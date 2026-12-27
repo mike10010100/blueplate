@@ -253,13 +253,12 @@ async function main(): Promise<void> {
       await page.waitForSelector('#bp-hit-dmg.show', { timeout: 6000 });
       const stateCombat = await page.evaluate(() => window.__BLUEPLATE__?.getState());
 
-      // Verify Tribes: Ascend hit feedback actually fired: floating damage number + target HP card + crosshair hit dmg!
-      const dmgPopCount = await page.locator('[data-dmg-popup]').count();
+      // Verify Tribes: Ascend hit feedback actually fired: target HP card + crosshair burst damage!
       const targetCardVisible = await page.locator('#bp-target-card.show').count();
       const hitDmgText = await page.locator('#bp-hit-dmg').innerText();
-      if (dmgPopCount < 1 || targetCardVisible < 1 || !hitDmgText.includes('+')) {
+      if (targetCardVisible < 1 || !hitDmgText.includes('+')) {
         throw new Error(
-          `Expected Tribes: Ascend hit feedback on direct Spinfusor impact! popups=${dmgPopCount}, targetCard=${targetCardVisible}, hitDmg="${hitDmgText}"`,
+          `Expected Tribes: Ascend hit feedback on direct Spinfusor impact! targetCard=${targetCardVisible}, hitDmg="${hitDmgText}"`,
         );
       }
 

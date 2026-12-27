@@ -25,8 +25,12 @@ export const GAME_ACTIONS: ReadonlyArray<{
     label: 'TOGGLE AUTO-SKI',
     desc: 'Click Left Stick (like Sprint) to lock skis ON/OFF (L3 / Z)',
   },
-  { id: 'ski', label: 'HOLD TO SKI (SLIDE)', desc: 'Hold to glide/slide down slopes (○ / Space)' },
-  { id: 'jet', label: 'JETPACK UP', desc: 'Left Trigger flies UP (L2 / RMB)' },
+  {
+    id: 'ski',
+    label: 'HOLD TO SKI (SLIDE)',
+    desc: 'Hold to glide/slide down slopes (○ / RMB / Ctrl)',
+  },
+  { id: 'jet', label: 'JETPACK UP', desc: 'Fly UP with vertical thrusters (L2 / Space)' },
   {
     id: 'downjet',
     label: 'DOWNJET DIVE',
@@ -62,10 +66,12 @@ export type GamepadBinding =
 
 export type ButtonPromptStyle = 'auto' | 'playstation' | 'xbox' | 'nintendo' | 'generic';
 export type GamepadPresetId = 'fps-native' | 'tribes-bumper' | 'triggers-ski' | 'southpaw';
+export type KeyboardPresetId = 'modern-wasd' | 'classic-tribes';
 
 export interface ControlBindings {
-  version: 3;
+  version: 4;
   keyboard: Record<GameAction, string[]>;
+  rmbAction: 'ski' | 'jet'; // Modern WASD: RMB = Hold Ski (Space = Jet Up); Classic Tribes: RMB = Jet Up (Space = Ski)
   gamepad: Record<GameAction, GamepadBinding[]>;
   gamepadDeadzone: number; // 0.04..0.32
   lookSensitivity: number; // 0.5..2.5 (controller right-stick)
@@ -80,7 +86,7 @@ export interface ControlBindings {
   triggerResistanceIntensity: number; // 0..1
 }
 
-const STORAGE_KEY = 'blueplate_controls_v3';
+const STORAGE_KEY = 'blueplate_controls_v4';
 
 export const GAMEPAD_PRESETS: ReadonlyArray<{
   id: GamepadPresetId;
@@ -111,12 +117,14 @@ export const GAMEPAD_PRESETS: ReadonlyArray<{
 
 export function createDefaultBindings(): ControlBindings {
   return {
-    version: 3,
+    version: 4,
+    // Modern WASD vertical flight: Space = Jetpack UP, Shift = Downjet DOWN, RMB / Ctrl = Hold Ski, Z = Auto-Ski!
+    rmbAction: 'ski',
     keyboard: {
-      ski: ['Space'],
+      ski: ['ControlLeft', 'ControlRight'],
       toggleSki: ['KeyZ'],
-      jet: [], // Right Mouse Button handled natively in InputManager
-      downjet: ['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight'],
+      jet: ['Space'],
+      downjet: ['ShiftLeft', 'ShiftRight'],
       jump: ['KeyC'],
       fire: [], // Left Mouse Button handled natively in InputManager
       grenade: ['KeyG'],
@@ -167,6 +175,25 @@ export function createDefaultBindings(): ControlBindings {
     hapticsIntensity: 0.9,
     triggerResistanceIntensity: 0.65,
   };
+}
+
+export function applyKeyboardPreset(
+  current: ControlBindings,
+  presetId: KeyboardPresetId,
+): ControlBindings {
+  const next = cloneBindings(current);
+  if (presetId === 'classic-tribes') {
+    next.rmbAction = 'jet';
+    next.keyboard.ski = ['Space'];
+    next.keyboard.jet = [];
+    next.keyboard.downjet = ['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight'];
+  } else {
+    next.rmbAction = 'ski';
+    next.keyboard.ski = ['ControlLeft', 'ControlRight'];
+    next.keyboard.jet = ['Space'];
+    next.keyboard.downjet = ['ShiftLeft', 'ShiftRight'];
+  }
+  return next;
 }
 
 export function applyGamepadPreset(
@@ -238,6 +265,9 @@ export function loadControlBindings(): ControlBindings {
           merged.gamepad[act.id] = list.filter(isValidGamepadBinding).slice(0, 3);
         }
       }
+    }
+    if (parsed.rmbAction === 'ski' || parsed.rmbAction === 'jet') {
+      merged.rmbAction = parsed.rmbAction;
     }
     if (typeof parsed.gamepadDeadzone === 'number' && Number.isFinite(parsed.gamepadDeadzone)) {
       merged.gamepadDeadzone = Math.max(0.04, Math.min(0.32, parsed.gamepadDeadzone));

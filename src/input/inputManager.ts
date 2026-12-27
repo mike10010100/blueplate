@@ -327,8 +327,11 @@ export class InputManager {
       (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
       (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
 
-    let ski = this.isKeyActionDown('ski') || this.autoSkiActive;
-    let jet = this.mouseRight || this.isKeyActionDown('jet');
+    let ski =
+      this.isKeyActionDown('ski') ||
+      this.autoSkiActive ||
+      (this.bindings.rmbAction === 'ski' && this.mouseRight);
+    let jet = this.isKeyActionDown('jet') || (this.bindings.rmbAction === 'jet' && this.mouseRight);
     let downjet = this.isKeyActionDown('downjet');
     let fire = this.mouseLeft || this.isKeyActionDown('fire');
 

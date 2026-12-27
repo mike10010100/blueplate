@@ -2,6 +2,7 @@ import type { DiscoveredLobby } from '@mike10010100/skymatch';
 import { ARMOR_CLASSES, GRENADES, PACK_LABELS, WEAPONS } from '../content/loadouts';
 import {
   applyGamepadPreset,
+  applyKeyboardPreset,
   type ButtonPromptStyle,
   type ControlBindings,
   cloneBindings,
@@ -440,7 +441,7 @@ export class HudController {
 
     // Crisp single-row core flight bar (dynamically adapts to PlayStation / Xbox / Switch / KB+Mouse)
     const bindings = this.callbacks.getBindings();
-    const hintKey = `${usingGamepad ? 'gp' : 'kb'}:${promptFamily}:${JSON.stringify(bindings.gamepad.ski)}:${JSON.stringify(bindings.gamepad.toggleSki)}:${JSON.stringify(bindings.gamepad.jet)}:${JSON.stringify(bindings.gamepad.downjet)}:${JSON.stringify(bindings.gamepad.fire)}:${JSON.stringify(bindings.gamepad.grenade)}:${JSON.stringify(bindings.gamepad.menu)}`;
+    const hintKey = `${usingGamepad ? 'gp' : 'kb'}:${bindings.rmbAction}:${promptFamily}:${JSON.stringify(bindings.gamepad.ski)}:${JSON.stringify(bindings.gamepad.toggleSki)}:${JSON.stringify(bindings.gamepad.jet)}:${JSON.stringify(bindings.gamepad.downjet)}:${JSON.stringify(bindings.gamepad.fire)}:${JSON.stringify(bindings.gamepad.grenade)}:${JSON.stringify(bindings.gamepad.menu)}`;
     if (hintKey !== this.lastHintModeKey) {
       this.lastHintModeKey = hintKey;
       if (usingGamepad) {
@@ -454,6 +455,14 @@ export class HudController {
           <span class="hud-pill"><kbd>${escapeHtml(fmt('downjet'))}</kbd> DIVE</span>
           <span class="hud-pill"><kbd>${escapeHtml(fmt('fire'))}</kbd> FIRE</span>
           <span class="hud-pill"><kbd>${escapeHtml(fmt('grenade'))}</kbd> NITRON</span>
+        `;
+      } else if (bindings.rmbAction === 'ski') {
+        this.elHints.innerHTML = `
+          <span class="hud-pill"><kbd>SPACE</kbd> JET UP</span>
+          <span class="hud-pill"><kbd>SHIFT</kbd> DIVE</span>
+          <span class="hud-pill"><kbd>RMB/Z</kbd> SKI</span>
+          <span class="hud-pill"><kbd>LMB</kbd> FIRE</span>
+          <span class="hud-pill dim"><kbd>TAB</kbd> MENU</span>
         `;
       } else {
         this.elHints.innerHTML = `
@@ -1257,6 +1266,8 @@ export class HudController {
     const fmt = (act: GameAction) =>
       b.gamepad[act][0] ? formatGamepadBinding(b.gamepad[act][0], fam) : '—';
 
+    const modernKb = b.rmbAction === 'ski';
+
     return `
       <div class="modal-grid two-col">
         <section class="card">
@@ -1284,14 +1295,17 @@ export class HudController {
             <button type="button" class="btn${this.selection.muted ? ' selected' : ''}" data-toggle-mute data-focus-id="toggle-mute">
               ${this.selection.muted ? 'AUDIO: MUTED' : 'AUDIO: ON'}
             </button>
+            <button type="button" class="btn selected" data-toggle-kb-preset data-focus-id="toggle-kb-preset">
+              ${modernKb ? 'KB: SPACE JET / SHIFT DIVE' : 'KB: CLASSIC TRIBES (SPACE SKI)'}
+            </button>
           </div>
 
           <h2 style="margin-top:16px">How To Fly (Quick Guide)</h2>
           <div class="controls-grid">
-            <div><strong>${escapeHtml(fmt('toggleSki'))} / Z</strong> Toggle Auto-Ski</div>
-            <div><strong>${escapeHtml(fmt('ski'))} / SPACE</strong> Hold Slide-Ski</div>
-            <div><strong>${escapeHtml(fmt('jet'))} / RMB</strong> Jetpack UP</div>
+            <div><strong>${escapeHtml(fmt('jet'))} / ${modernKb ? 'SPACE' : 'RMB'}</strong> Jetpack UP</div>
             <div><strong>${escapeHtml(fmt('downjet'))} / SHIFT</strong> Downjet DOWN</div>
+            <div><strong>${escapeHtml(fmt('toggleSki'))} / Z</strong> Toggle Auto-Ski</div>
+            <div><strong>${escapeHtml(fmt('ski'))} / ${modernKb ? 'RMB·CTRL' : 'SPACE'}</strong> Hold Ski</div>
             <div><strong>${escapeHtml(fmt('fire'))} / LMB</strong> Fire Weapon</div>
             <div><strong>${escapeHtml(fmt('grenade'))} / G</strong> Nitron / Frag</div>
             <div><strong>${escapeHtml(fmt('jump'))} / C</strong> Jump / Hop</div>
@@ -1665,7 +1679,7 @@ export class HudController {
         }
 
         <div class="modal-footer">
-          <span class="brand-sub">FPS Standard: L3 Auto-Ski · ○ Slide-Ski · L2 Jet UP · L1 Downjet · R2 Fire · R1 Nitron · ✕ Jump</span>
+          <span class="brand-sub">KB: WASD + Space Jet UP + Shift Downjet + RMB/Z Ski · Pad: L2 Jet + L1 Downjet + L3 Auto-Ski + R2 Fire</span>
           <form method="dialog" class="btn-row">
             <button class="btn" value="restart" data-focus-id="btn-restart">RESTART MATCH</button>
             <button class="btn primary" value="deploy" data-focus-id="btn-play-footer">DROP IN</button>
@@ -1749,6 +1763,16 @@ export class HudController {
     this.dialog.querySelector('[data-toggle-mute]')?.addEventListener('click', () => {
       this.selection.muted = !this.selection.muted;
       this.renderDialogBody('toggle-mute');
+    });
+
+    this.dialog.querySelector('[data-toggle-kb-preset]')?.addEventListener('click', () => {
+      const cur = this.callbacks.getBindings();
+      const next = applyKeyboardPreset(
+        cur,
+        cur.rmbAction === 'ski' ? 'classic-tribes' : 'modern-wasd',
+      );
+      this.callbacks.onUpdateBindings(next);
+      this.renderDialogBody('toggle-kb-preset');
     });
 
     this.dialog.querySelector('[data-at-signin]')?.addEventListener('click', async () => {

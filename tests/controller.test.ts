@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyGamepadPreset,
+  applyKeyboardPreset,
   createDefaultBindings,
   detectGamepadFamily,
   formatGamepadBinding,
@@ -62,10 +63,17 @@ describe('BLUEPLATE controller bindings & independent twin-stick camera', () => 
     expect(def.gamepad.fire[0]).toEqual({ kind: 'button', index: 7 }); // R2 Fire
     expect(def.gamepad.grenade[0]).toEqual({ kind: 'button', index: 5 }); // R1 Nitron
     expect(def.gamepad.jump).toEqual([{ kind: 'button', index: 0 }]); // ✕ Jump
-    expect(def.keyboard.ski).toEqual(['Space']);
+    expect(def.keyboard.jet).toEqual(['Space']);
+    expect(def.keyboard.downjet).toEqual(['ShiftLeft', 'ShiftRight']);
+    expect(def.keyboard.ski).toEqual(['ControlLeft', 'ControlRight']);
+    expect(def.rmbAction).toBe('ski');
     expect(def.keyboard.jump).toEqual(['KeyC']);
     expect(def.controllerAimAssist).toBe(true);
     expect(def.autoSkiOnSpawn).toBe(false);
+
+    const classicKb = applyKeyboardPreset(def, 'classic-tribes');
+    expect(classicKb.keyboard.ski).toEqual(['Space']);
+    expect(classicKb.rmbAction).toBe('jet');
 
     const bumper = applyGamepadPreset(def, 'tribes-bumper');
     expect(bumper.gamepad.ski[0]).toEqual({ kind: 'button', index: 4 }); // L1 Ski
