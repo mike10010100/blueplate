@@ -1,0 +1,170 @@
+import { describe, expect, it } from 'vitest';
+import { len3, MS_TO_KMH, SIM_DT } from '../src/sim/detMath';
+import { KATABATIC_SPIRE } from '../src/sim/terrain';
+import { neutralInput } from '../src/sim/types';
+import { GameWorld } from '../src/sim/world';
+import { VgsController } from '../src/ui/vgs';
+
+describe('blueplate 120 Hz skiing, downjet, and impulse physics', () => {
+  it('accelerates smoothly downhill into Katabatic Spire bowl while skiing', () => {
+    const world = new GameWorld({ mode: 'sandbox', humanClass: 'light', humanPack: 'downjet' });
+    const h = world.getHuman();
+    // Place on the high west lip descending into the X=-175 speed bowl
+    h.pos = { x: -115, y: KATABATIC_SPIRE.heightAt(-115, 220) + 1.5, z: 220 };
+    h.vel = { x: -12, y: 0, z: -18 };
+
+    const inp = neutralInput(0.45, -0.1);
+    inp.ski = true;
+    inp.moveForward = 1;
+
+    let peakKmh = 0;
+    for (let i = 0; i < 480; i++) {
+      world.step(inp, SIM_DT);
+      const kmh = len3(h.vel.x, h.vel.y, h.vel.z) * MS_TO_KMH;
+      if (kmh > peakKmh) peakKmh = kmh;
+    }
+
+    expect(Number.isFinite(h.pos.x)).toBe(true);
+    expect(Number.isFinite(h.pos.y)).toBe(true);
+    expect(peakKmh).toBeGreaterThan(150);
+  });
+
+  it('Legions Downjet pack plunges into bowls faster and boosts speed over passive gravity', () => {
+    const runDive = (useDownjet: boolean) => {
+      const w = new GameWorld({ mode: 'sandbox', humanClass: 'light', humanPack: 'downjet' });
+      const h = w.getHuman();
+      // Start airborne above the steep back-bowl slope descending toward the base valley
+      h.pos = { x: 0, y: KATABATIC_SPIRE.heightAt(0, 420) + 16, z: 420 };
+      h.vel = { x: 0, y: 0, z: -18 };
+      let peakKmh = 0;
+      for (let i = 0; i < 300; i++) {
+        const inp = neutralInput(0, -0.15);
+        inp.ski = true;
+        inp.downjet = useDownjet && i < 180;
+        w.step(inp, SIM_DT);
+        const kmh = len3(h.vel.x, h.vel.y, h.vel.z) * MS_TO_KMH;
+        if (kmh > peakKmh) peakKmh = kmh;
+      }
+      return { peakKmh, endEnergy: h.energy };
+    };
+
+    const passive = runDive(false);
+    const downjet = runDive(true);
+    expect(downjet.peakKmh).toBeGreaterThan(passive.peakKmh + 18);
+    expect(downjet.endEnergy).toBeLessThan(passive.endEnergy);
+  });
+
+  it('Spinfusor disc-jump and Impact Nitron deliver strong deterministic self-impulse', () => {
+    const testSelfBoost = (useNitron: boolean) => {
+      const w = new GameWorld({ mode: 'sandbox', humanClass: 'light', humanPack: 'downjet' });
+      const h = w.getHuman();
+      const startZ = 280;
+      h.pos = { x: 0, y: KATABATIC_SPIRE.heightAt(0, startZ) + 0.1, z: startZ };
+      h.vel = { x: 0, y: 0, z: -20 };
+
+      // Aim behind and down at skis while skiing forward (-Z)
+      const boostInp = neutralInput(Math.PI, -0.82);
+      boostInp.ski = true;
+      if (useNitron) boostInp.grenade = true;
+      else boostInp.fire = true;
+      w.step(boostInp, SIM_DT);
+
+      const skiInp = neutralInput(0, 0);
+      skiInp.ski = true;
+      let peakHoriz = 0;
+      for (let i = 0; i < 45; i++) {
+        w.step(skiInp, SIM_DT);
+        const hSpd = Math.hypot(h.vel.x, h.vel.z);
+        if (hSpd > peakHoriz) peakHoriz = hSpd;
+      }
+      return peakHoriz;
+    };
+
+    const discHoriz = testSelfBoost(false);
+    const nitronHoriz = testSelfBoost(true);
+    expect(discHoriz).toBeGreaterThan(33); // +13+ m/s horizontal surge from 20 m/s!
+    expect(nitronHoriz).toBeGreaterThan(36); // Nitron gives even stronger horizontal impulse!
+  });
+
+  it('awards BLUE PLATE SPECIAL on midair Spinfusor direct hit', () => {
+    const w = new GameWorld({ mode: 'tdm', botsPerTeam: 1, seed: 42 });
+    const h = w.getHuman();
+    const enemy = w.players.find((p) => p.team !== h.team);
+    expect(enemy).toBeDefined();
+    if (!enemy) return;
+
+    // Place shooter & airborne target 14m apart in clear air
+    const baseY = KATABATIC_SPIRE.heightAt(0, 0) + 18;
+    h.pos = { x: 0, y: baseY, z: 14 };
+    h.vel = { x: 0, y: 0, z: 0 };
+    enemy.pos = { x: 0, y: baseY, z: 0 };
+    enemy.vel = { x: 0, y: 0, z: 0 };
+    enemy.grounded = false;
+
+    const inp = neutralInput(0, -0.05);
+    inp.fire = true;
+    let sawBluePlate = false;
+    for (let i = 0; i < 45; i++) {
+      const evs = w.step(i === 0 ? inp : neutralInput(0, 0), SIM_DT);
+      if (evs.some((e) => e.type === 'accolade' && e.label === 'BLUE PLATE SPECIAL')) {
+        sawBluePlate = true;
+      }
+    }
+    expect(sawBluePlate).toBe(true);
+    expect(h.bluePlates).toBeGreaterThanOrEqual(1);
+  });
+
+  it('is bit-exact deterministic across identical 120 Hz runs and stable with 5v5 skiing bots', () => {
+    const runMatch = () => {
+      const w = new GameWorld({
+        mode: 'ctf',
+        botsPerTeam: 5,
+        botDifficulty: 'shazbot',
+        seed: 9001,
+      });
+      for (let i = 0; i < 600; i++) {
+        const inp = neutralInput(Math.sin(i * 0.01) * 0.25, -0.05);
+        inp.ski = true;
+        inp.jet = i % 120 < 40;
+        inp.moveForward = 1;
+        w.step(inp, SIM_DT);
+      }
+      return w;
+    };
+
+    const a = runMatch();
+    const b = runMatch();
+
+    expect(a.players.length).toBe(10);
+    for (let i = 0; i < a.players.length; i++) {
+      expect(a.players[i].pos).toEqual(b.players[i].pos);
+      expect(a.players[i].vel).toEqual(b.players[i].vel);
+      expect(a.players[i].hp).toBe(b.players[i].hp);
+      expect(Number.isFinite(a.players[i].pos.x)).toBe(true);
+      expect(Number.isFinite(a.players[i].pos.y)).toBe(true);
+      expect(Number.isFinite(a.players[i].pos.z)).toBe(true);
+    }
+
+    // Bots actually ski fast!
+    const fastestBot = Math.max(...a.players.filter((p) => p.isBot).map((p) => p.topSpeedKmh));
+    expect(fastestBot).toBeGreaterThan(95);
+  });
+
+  it('resolves iconic VGS quick-chat macros cleanly', () => {
+    const vgs = new VgsController();
+    expect(vgs.handleKey('V')).toBeNull();
+    expect(vgs.isOpen()).toBe(true);
+    expect(vgs.handleKey('G')).toBeNull();
+    const shazbot = vgs.handleKey('S');
+    expect(shazbot?.code).toBe('VGS');
+    expect(shazbot?.text).toBe('Shazbot!');
+    expect(vgs.isOpen()).toBe(false);
+
+    vgs.handleKey('V');
+    vgs.handleKey('G');
+    vgs.handleKey('T');
+    const taunt = vgs.handleKey('G');
+    expect(taunt?.code).toBe('VGTG');
+    expect(taunt?.text).toBe('I am the greatest!');
+  });
+});

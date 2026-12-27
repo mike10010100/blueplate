@@ -1,0 +1,419 @@
+import { ARMOR_CLASSES, GRENADES, getEffectiveMaxEnergy } from '../content/loadouts';
+import { computeBotInput } from './ai';
+import {
+  type CombatContext,
+  dropPlayerFlag,
+  spawnWeaponProjectile,
+  stepDrones,
+  stepFlags,
+  stepProjectiles,
+  throwGrenade,
+} from './combat';
+import { clamp, DetRng, SIM_DT } from './detMath';
+import { stepPlayerMovement } from './movement';
+import { KATABATIC_SPIRE } from './terrain';
+import type {
+  ArmorClassId,
+  BotDifficulty,
+  BotRole,
+  FlagState,
+  GameModeId,
+  MapDefinition,
+  PackId,
+  PlayerInput,
+  PlayerState,
+  ProjectileState,
+  SimEvent,
+  TargetDrone,
+  TeamId,
+  WeaponId,
+} from './types';
+
+export interface WorldConfig {
+  mode: GameModeId;
+  botsPerTeam: number;
+  botDifficulty: BotDifficulty;
+  seed: number;
+  humanHandle: string;
+  humanClass: ArmorClassId;
+  humanPack?: PackId;
+  humanWeapons?: [WeaponId, WeaponId];
+  inheritanceOverride?: number;
+}
+
+const BOT_NAMES: Record<TeamId, string[]> = {
+  0: ['Valkyrie', 'Zephyr', 'Glacier', 'Cobalt', 'Strider', 'Frostbite', 'Arcadia', 'Nimbus'],
+  1: ['Viper', 'Cinder', 'Kestrel', 'Crimson', 'Havoc', 'Talon', 'Scorch', 'Raptor'],
+};
+
+const ROLE_ROTATION: BotRole[] = ['capper', 'chaser', 'duelist', 'hof', 'duelist'];
+const ROLE_CLASS: Record<BotRole, ArmorClassId> = {
+  capper: 'light',
+  chaser: 'light',
+  duelist: 'medium',
+  hof: 'heavy',
+};
+
+export class GameWorld {
+  readonly map: MapDefinition;
+  readonly config: WorldConfig;
+  readonly rng: DetRng;
+
+  tick = 0;
+  timeSec = 0;
+  players: PlayerState[] = [];
+  projectiles: ProjectileState[] = [];
+  flags: [FlagState, FlagState];
+  drones: TargetDrone[] = [];
+  teamScores: [number, number] = [0, 0];
+  scoreLimit = 5;
+  matchWinner: TeamId | null = null;
+  events: SimEvent[] = [];
+
+  private nextProjId = 1;
+  private nextPlayerId = 1;
+
+  constructor(config: Partial<WorldConfig> = {}, map: MapDefinition = KATABATIC_SPIRE) {
+    this.map = map;
+    this.config = {
+      mode: config.mode ?? 'ctf',
+      botsPerTeam: config.botsPerTeam ?? 5,
+      botDifficulty: config.botDifficulty ?? 'veteran',
+      seed: config.seed ?? 1337,
+      humanHandle: config.humanHandle ?? 'PLAYER',
+      humanClass: config.humanClass ?? 'light',
+      humanPack: config.humanPack,
+      humanWeapons: config.humanWeapons,
+      inheritanceOverride: config.inheritanceOverride,
+    };
+    this.rng = new DetRng(this.config.seed);
+    this.scoreLimit = this.config.mode === 'ctf' ? 5 : 25;
+
+    this.flags = [this.makeFlag(0), this.makeFlag(1)];
+    this.setupEntities();
+  }
+
+  private makeFlag(team: TeamId): FlagState {
+    const home = this.map.flagHome[team];
+    return {
+      team,
+      homePos: { ...home },
+      pos: { ...home },
+      vel: { x: 0, y: 0, z: 0 },
+      carrierId: null,
+      atHome: true,
+      returnTimer: 0,
+      pickupLockTimer: 0,
+      pickupLockPlayerId: null,
+    };
+  }
+
+  private setupEntities(): void {
+    this.players = [];
+    this.projectiles = [];
+    this.drones = [];
+    this.teamScores = [0, 0];
+    this.matchWinner = null;
+
+    // Human player is always ID 1 on Team 0 (Diamond Sword)
+    const human = this.createPlayer({
+      handle: this.config.humanHandle,
+      team: 0,
+      isHuman: true,
+      armorClass: this.config.humanClass,
+      pack: this.config.humanPack,
+      weapons: this.config.humanWeapons,
+      botRole: 'capper',
+      spawnIdx: 0,
+    });
+    this.players.push(human);
+
+    if (this.config.mode === 'sandbox') {
+      // Spawn floating midair practice drones across Katabatic bowls!
+      this.drones = this.map.droneAnchors.map((anchor, idx) => ({
+        id: idx + 1,
+        anchorPos: { ...anchor },
+        pos: { ...anchor },
+        vel: { x: 0, y: 0, z: 0 },
+        phase: idx * 0.9,
+        orbitRadius: 16 + (idx % 3) * 8,
+        bobAmp: 4.5 + (idx % 2) * 3.5,
+        radius: 2.0,
+        hp: 700,
+        maxHp: 700,
+        respawnTimer: 0,
+      }));
+      return;
+    }
+
+    // Spawn balanced bot teams (friendly bots = botsPerTeam - 1, enemy bots = botsPerTeam)
+    const count = clamp(this.config.botsPerTeam, 1, 8);
+    for (let i = 1; i < count; i++) {
+      const role = ROLE_ROTATION[i % ROLE_ROTATION.length];
+      this.players.push(
+        this.createPlayer({
+          handle: `[BOT] ${BOT_NAMES[0][(i - 1) % BOT_NAMES[0].length]}`,
+          team: 0,
+          isHuman: false,
+          armorClass: ROLE_CLASS[role],
+          botRole: role,
+          spawnIdx: i,
+        }),
+      );
+    }
+    for (let i = 0; i < count; i++) {
+      const role = ROLE_ROTATION[i % ROLE_ROTATION.length];
+      this.players.push(
+        this.createPlayer({
+          handle: `[BOT] ${BOT_NAMES[1][i % BOT_NAMES[1].length]}`,
+          team: 1,
+          isHuman: false,
+          armorClass: ROLE_CLASS[role],
+          botRole: role,
+          spawnIdx: i,
+        }),
+      );
+    }
+  }
+
+  private createPlayer(opts: {
+    handle: string;
+    team: TeamId;
+    isHuman: boolean;
+    armorClass: ArmorClassId;
+    pack?: PackId;
+    weapons?: [WeaponId, WeaponId];
+    botRole: BotRole;
+    spawnIdx: number;
+  }): PlayerState {
+    const spec = ARMOR_CLASSES[opts.armorClass];
+    const pack = opts.pack ?? spec.defaultPack;
+    const weapons: [WeaponId, WeaponId] = opts.weapons
+      ? [...opts.weapons]
+      : [...spec.defaultWeapons];
+    const spawns = this.map.spawns[opts.team];
+    const sp = spawns[opts.spawnIdx % spawns.length];
+    const faceYaw = opts.team === 0 ? 0 : Math.PI; // Team 0 (+Z) looks -Z; Team 1 (-Z) looks +Z
+    const maxEnergy = getEffectiveMaxEnergy(spec, pack);
+
+    return {
+      id: this.nextPlayerId++,
+      handle: opts.handle,
+      team: opts.team,
+      isHuman: opts.isHuman,
+      isBot: !opts.isHuman,
+      botRole: opts.botRole,
+      armorClass: opts.armorClass,
+      pack,
+      weapons,
+      activeSlot: 0,
+      grenadeType: spec.defaultGrenade,
+      grenadeAmmo: GRENADES[spec.defaultGrenade].maxAmmo,
+      pos: { ...sp },
+      vel: { x: 0, y: 0, z: 0 },
+      yaw: faceYaw,
+      pitch: -0.04,
+      hp: spec.maxHp,
+      maxHp: spec.maxHp,
+      energy: maxEnergy,
+      maxEnergy,
+      energyRegenTimer: 0,
+      hpRegenTimer: 0,
+      grounded: false,
+      skiing: false,
+      jetting: false,
+      downjetting: false,
+      shieldActive: false,
+      thrustCooldown: 0,
+      fireCooldown: 0,
+      grenadeCooldown: 0,
+      alive: true,
+      respawnTimer: 0,
+      carryingFlagTeam: null,
+      kills: 0,
+      deaths: 0,
+      bluePlates: 0,
+      flagCaps: 0,
+      score: 0,
+      topSpeedKmh: 0,
+      lastTerrainNormal: { x: 0, y: 1, z: 0 },
+      lastDamagedBy: null,
+      lastDamagedAtSec: -999,
+      botRouteIdx: opts.spawnIdx % 3,
+      botWaypointIdx: 0,
+      botTargetId: null,
+      botStrafeDir: opts.spawnIdx % 2 === 0 ? 1 : -1,
+      botDecisionTimer: 0,
+    };
+  }
+
+  getHuman(): PlayerState {
+    return this.players[0];
+  }
+
+  setHumanLoadout(armorClass: ArmorClassId, pack: PackId, weapons?: [WeaponId, WeaponId]): void {
+    const p = this.getHuman();
+    const spec = ARMOR_CLASSES[armorClass];
+    p.armorClass = armorClass;
+    p.pack = spec.allowedPacks.includes(pack) ? pack : spec.defaultPack;
+    p.weapons = weapons ? [...weapons] : [...spec.defaultWeapons];
+    p.grenadeType = spec.defaultGrenade;
+    p.grenadeAmmo = GRENADES[spec.defaultGrenade].maxAmmo;
+    p.maxHp = spec.maxHp;
+    p.hp = spec.maxHp;
+    p.maxEnergy = getEffectiveMaxEnergy(spec, p.pack);
+    p.energy = p.maxEnergy;
+    p.shieldActive = false;
+    p.activeSlot = 0;
+  }
+
+  respawnPlayer(p: PlayerState): void {
+    const spec = ARMOR_CLASSES[p.armorClass];
+    const spawns = this.map.spawns[p.team];
+    const idx = Math.floor(this.rng.next() * spawns.length);
+    const sp = spawns[idx];
+    p.pos = { ...sp };
+    p.vel = { x: 0, y: 0, z: 0 };
+    p.yaw = p.team === 0 ? 0 : Math.PI;
+    p.pitch = -0.04;
+    p.hp = spec.maxHp;
+    p.maxHp = spec.maxHp;
+    p.maxEnergy = getEffectiveMaxEnergy(spec, p.pack);
+    p.energy = p.maxEnergy;
+    p.grenadeAmmo = GRENADES[p.grenadeType].maxAmmo;
+    p.energyRegenTimer = 0;
+    p.hpRegenTimer = 0;
+    p.fireCooldown = 0;
+    p.grenadeCooldown = 0;
+    p.thrustCooldown = 0;
+    p.shieldActive = false;
+    p.alive = true;
+    p.respawnTimer = 0;
+    p.carryingFlagTeam = null;
+    p.botWaypointIdx = 0;
+    p.botRouteIdx = Math.floor(this.rng.next() * this.map.capRoutes[p.team].length);
+  }
+
+  step(humanInput: PlayerInput, dt = SIM_DT): SimEvent[] {
+    this.tick++;
+    this.timeSec += dt;
+    const frameEvents: SimEvent[] = [];
+
+    const ctx: CombatContext = {
+      map: this.map,
+      players: this.players,
+      projectiles: this.projectiles,
+      flags: this.flags,
+      drones: this.drones,
+      events: frameEvents,
+      timeSec: this.timeSec,
+      inheritanceOverride: this.config.inheritanceOverride,
+      nextProjectileId: () => this.nextProjId++,
+      onPlayerKilled: (victim, killer, weaponId, isMidair) => {
+        victim.alive = false;
+        victim.deaths++;
+        victim.respawnTimer = 3.2;
+        if (victim.carryingFlagTeam !== null) {
+          dropPlayerFlag(victim, ctx, 4);
+        }
+        if (killer) {
+          killer.kills++;
+          killer.score += isMidair ? 350 : 150;
+          if (this.config.mode === 'tdm') {
+            this.teamScores[killer.team]++;
+          }
+        }
+        frameEvents.push({
+          type: 'kill',
+          timeSec: this.timeSec,
+          actorId: killer?.id,
+          targetId: victim.id,
+          weaponId,
+          isMidair,
+          pos: { ...victim.pos },
+        });
+      },
+    };
+
+    // 1. Step all players (human + skiing AI bots)
+    for (let i = 0; i < this.players.length; i++) {
+      const p = this.players[i];
+      if (!p.alive) {
+        p.respawnTimer -= dt;
+        if (p.respawnTimer <= 0) {
+          this.respawnPlayer(p);
+        }
+        continue;
+      }
+
+      if (p.fireCooldown > 0) p.fireCooldown = Math.max(0, p.fireCooldown - dt);
+      if (p.grenadeCooldown > 0) p.grenadeCooldown = Math.max(0, p.grenadeCooldown - dt);
+
+      // Classic Tribes passive health regeneration out of combat
+      if (p.hp < p.maxHp) {
+        if (p.hpRegenTimer > 0) {
+          p.hpRegenTimer = Math.max(0, p.hpRegenTimer - dt);
+        } else {
+          p.hp = Math.min(p.maxHp, p.hp + p.maxHp * 0.14 * dt);
+        }
+      }
+
+      const input = p.isHuman
+        ? humanInput
+        : computeBotInput(
+            p,
+            this.players,
+            this.flags,
+            this.map,
+            this.config.mode,
+            this.config.botDifficulty,
+            this.rng,
+            dt,
+          );
+
+      // Weapon slot switch
+      p.activeSlot = input.weaponSlot;
+
+      // Shield toggle edge handling (only toggle for human via explicit input; bots manage directly)
+      if (p.isHuman && input.packActivate && p.pack === 'shield') {
+        p.shieldActive = !p.shieldActive;
+      }
+
+      // Flag throw / midair pass!
+      if (input.throwFlag && p.carryingFlagTeam !== null) {
+        dropPlayerFlag(p, ctx, 24);
+      }
+
+      stepPlayerMovement(p, input, this.map, dt, this.timeSec, frameEvents);
+
+      if (input.fire) {
+        spawnWeaponProjectile(p, ctx);
+      }
+      if (input.grenade) {
+        throwGrenade(p, ctx);
+      }
+    }
+
+    // 2. Step floating practice drones
+    if (this.drones.length > 0) {
+      stepDrones(dt, this.timeSec, this.drones);
+    }
+
+    // 3. Step projectiles, splash impulse & combat hits
+    stepProjectiles(dt, ctx);
+
+    // 4. Step CTF flags
+    if (this.config.mode === 'ctf') {
+      stepFlags(dt, this.flags, this.players, this.map, this.teamScores, this.timeSec, frameEvents);
+    }
+
+    // Check win condition (non-sandbox)
+    if (this.config.mode !== 'sandbox' && this.matchWinner === null) {
+      if (this.teamScores[0] >= this.scoreLimit) this.matchWinner = 0;
+      else if (this.teamScores[1] >= this.scoreLimit) this.matchWinner = 1;
+    }
+
+    this.events = frameEvents;
+    return frameEvents;
+  }
+}

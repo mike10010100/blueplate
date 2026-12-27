@@ -1,0 +1,19 @@
+{
+  "client_id": "https://blueplate.mike10010100.com/oauth-client-metadata.json",
+  "client_name": "BLUEPLATE",
+  "client_uri": "https://blueplate.mike10010100.com/",
+  "redirect_uris": [
+    "https://blueplate.mike10010100.com/"
+  ],
+  "scope": "atproto transition:generic",
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_method": "none",
+  "application_type": "web",
+  "dpop_bound_access_tokens": true
+}

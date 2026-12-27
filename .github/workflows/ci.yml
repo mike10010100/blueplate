@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout blueplate
+        uses: actions/checkout@v4
+        with:
+          path: blueplate
+
+      - name: Checkout skymatch
+        uses: actions/checkout@v4
+        with:
+          repository: mike10010100/skymatch
+          path: skymatch
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build skymatch
+        working-directory: skymatch
+        run: npm ci && npm run check
+
+      - name: Check & build blueplate
+        working-directory: blueplate
+        run: npm ci && npm run check
