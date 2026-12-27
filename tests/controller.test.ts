@@ -53,17 +53,23 @@ describe('BLUEPLATE controller bindings & independent twin-stick camera', () => 
     expect(stick.mag).toBeCloseTo(1, 2);
   });
 
-  it('supports Console Flow (L3 Auto-Ski + non-conflicting Jump), Trigger Ski, and Southpaw presets', () => {
+  it('supports FPS Standard default (L2 Jet, L1 Downjet, L3 Auto-Ski, R2 Fire, R1 Nitron) + legacy presets', () => {
     const def = createDefaultBindings();
-    expect(def.gamepad.ski).toEqual([{ kind: 'button', index: 4 }]); // L1 only (no ✕ collision!)
     expect(def.gamepad.toggleSki).toEqual([{ kind: 'button', index: 10 }]); // L3 Auto-Ski
-    expect(def.gamepad.jump).toEqual([{ kind: 'button', index: 0 }]); // ✕ dedicated Jump
-    expect(def.gamepad.jet[0]).toEqual({ kind: 'button', index: 6 }); // L2
-    expect(def.gamepad.downjet[0]).toEqual({ kind: 'button', index: 5 }); // R1
-    expect(def.gamepad.fire[0]).toEqual({ kind: 'button', index: 7 }); // R2
+    expect(def.gamepad.ski).toEqual([{ kind: 'button', index: 1 }]); // ○ Slide-Ski
+    expect(def.gamepad.jet[0]).toEqual({ kind: 'button', index: 6 }); // L2 Jet UP
+    expect(def.gamepad.downjet[0]).toEqual({ kind: 'button', index: 4 }); // L1 Downjet DOWN
+    expect(def.gamepad.fire[0]).toEqual({ kind: 'button', index: 7 }); // R2 Fire
+    expect(def.gamepad.grenade[0]).toEqual({ kind: 'button', index: 5 }); // R1 Nitron
+    expect(def.gamepad.jump).toEqual([{ kind: 'button', index: 0 }]); // ✕ Jump
     expect(def.keyboard.ski).toEqual(['Space']);
-    expect(def.keyboard.jump).toEqual(['KeyC']); // Zero Space collision!
+    expect(def.keyboard.jump).toEqual(['KeyC']);
     expect(def.controllerAimAssist).toBe(true);
+    expect(def.autoSkiOnSpawn).toBe(false);
+
+    const bumper = applyGamepadPreset(def, 'tribes-bumper');
+    expect(bumper.gamepad.ski[0]).toEqual({ kind: 'button', index: 4 }); // L1 Ski
+    expect(bumper.gamepad.downjet[0]).toEqual({ kind: 'button', index: 5 }); // R1 Downjet
 
     const trig = applyGamepadPreset(def, 'triggers-ski');
     expect(trig.gamepad.ski[0]).toEqual({ kind: 'button', index: 6 }); // L2

@@ -16,6 +16,7 @@ import {
   resolvePromptFamily,
 } from '../input/bindings';
 import type { DualSenseDemoCue, DualSenseStatus } from '../input/dualsenseHaptics';
+import type { TacticalScreenMarker } from '../render/renderer';
 import { len3, MS_TO_KMH } from '../sim/detMath';
 import type {
   ArmorClassId,
@@ -98,6 +99,10 @@ export class HudController {
   private lastHintModeKey = '';
 
   // Cached HUD DOM nodes
+  private elTacticalLayer!: HTMLElement;
+  private tacticalNodes = new Map<string, HTMLElement>();
+  private elRadarCanvas!: HTMLCanvasElement;
+  private radarCtx: CanvasRenderingContext2D | null = null;
   private elCrosshair!: HTMLElement;
   private elReloadWrap!: HTMLElement;
   private elReloadFill!: HTMLElement;
@@ -234,14 +239,19 @@ export class HudController {
     usingGamepad: boolean,
     promptFamily: ResolvedPromptFamily,
     autoSkiActive = false,
+    tacticalMarkers: readonly TacticalScreenMarker[] = [],
   ): void {
     const p = world.getHuman();
     const speedKmh = Math.round(len3(p.vel.x, p.vel.y, p.vel.z) * MS_TO_KMH);
     const now = performance.now();
 
-    // Crisp 4-pill core flight bar (dynamically adapts to PlayStation / Xbox / Switch / KB+Mouse)
+    // Update crisp screen-space IFF enemy/flag/lead markers & circular tactical radar
+    this.updateTacticalMarkers(tacticalMarkers);
+    this.drawTacticalRadar(world, now);
+
+    // Crisp single-row core flight bar (dynamically adapts to PlayStation / Xbox / Switch / KB+Mouse)
     const bindings = this.callbacks.getBindings();
-    const hintKey = `${usingGamepad ? 'gp' : 'kb'}:${promptFamily}:${JSON.stringify(bindings.gamepad.ski)}:${JSON.stringify(bindings.gamepad.toggleSki)}:${JSON.stringify(bindings.gamepad.jet)}:${JSON.stringify(bindings.gamepad.downjet)}:${JSON.stringify(bindings.gamepad.fire)}:${JSON.stringify(bindings.gamepad.menu)}`;
+    const hintKey = `${usingGamepad ? 'gp' : 'kb'}:${promptFamily}:${JSON.stringify(bindings.gamepad.ski)}:${JSON.stringify(bindings.gamepad.toggleSki)}:${JSON.stringify(bindings.gamepad.jet)}:${JSON.stringify(bindings.gamepad.downjet)}:${JSON.stringify(bindings.gamepad.fire)}:${JSON.stringify(bindings.gamepad.grenade)}:${JSON.stringify(bindings.gamepad.menu)}`;
     if (hintKey !== this.lastHintModeKey) {
       this.lastHintModeKey = hintKey;
       if (usingGamepad) {
@@ -250,17 +260,17 @@ export class HudController {
             ? formatGamepadBinding(bindings.gamepad[act][0], promptFamily)
             : '—';
         this.elHints.innerHTML = `
-          <span class="hud-pill"><kbd>${escapeHtml(fmt('ski'))}/${escapeHtml(fmt('toggleSki'))}</kbd> SKI</span>
+          <span class="hud-pill"><kbd>${escapeHtml(fmt('toggleSki'))}/${escapeHtml(fmt('ski'))}</kbd> SKI</span>
           <span class="hud-pill"><kbd>${escapeHtml(fmt('jet'))}</kbd> JET</span>
-          <span class="hud-pill"><kbd>${escapeHtml(fmt('downjet'))}</kbd> DOWNJET</span>
+          <span class="hud-pill"><kbd>${escapeHtml(fmt('downjet'))}</kbd> DIVE</span>
           <span class="hud-pill"><kbd>${escapeHtml(fmt('fire'))}</kbd> FIRE</span>
-          <span class="hud-pill dim"><kbd>${escapeHtml(fmt('menu'))}</kbd> MENU</span>
+          <span class="hud-pill"><kbd>${escapeHtml(fmt('grenade'))}</kbd> NITRON</span>
         `;
       } else {
         this.elHints.innerHTML = `
           <span class="hud-pill"><kbd>SPACE</kbd> SKI</span>
           <span class="hud-pill"><kbd>RMB</kbd> JET</span>
-          <span class="hud-pill"><kbd>SHIFT</kbd> DOWNJET</span>
+          <span class="hud-pill"><kbd>SHIFT</kbd> DIVE</span>
           <span class="hud-pill"><kbd>LMB</kbd> FIRE</span>
           <span class="hud-pill dim"><kbd>TAB</kbd> MENU</span>
         `;
@@ -396,6 +406,212 @@ export class HudController {
       !this.dialog.open && !pointerLocked && !usingGamepad ? 'block' : 'none';
   }
 
+  private updateTacticalMarkers(markers: readonly TacticalScreenMarker[]): void {
+    const seen = new Set<string>();
+    for (let i = 0; i < markers.length; i++) {
+      const m = markers[i];
+      seen.add(m.id);
+      let el = this.tacticalNodes.get(m.id);
+      if (!el) {
+        el = document.createElement('div');
+        el.className = `iff-marker iff-${m.kind}`;
+        if (m.kind === 'enemy') el.setAttribute('data-iff-enemy', '1');
+        this.elTacticalLayer.appendChild(el);
+        this.tacticalNodes.set(m.id, el);
+      }
+
+      el.style.left = `${(m.sx * 100).toFixed(2)}%`;
+      el.style.top = `${(m.sy * 100).toFixed(2)}%`;
+
+      if (m.kind === 'lead') {
+        el.className = 'iff-marker iff-lead';
+        if (!el.firstChild) {
+          el.innerHTML = '<div class="lead-ring"><div class="lead-dot"></div></div>';
+        }
+        continue;
+      }
+
+      el.className = `iff-marker iff-${m.kind}${m.offscreen ? ' offscreen' : ''}${m.carryingFlag ? ' carrier' : ''}`;
+
+      if (m.kind === 'ally') {
+        const showName = !m.offscreen && m.distM < 65;
+        el.innerHTML = `<div class="iff-ally-dot"></div>${showName ? `<div class="iff-dist">${m.distM}m</div>` : ''}`;
+      } else if (m.kind === 'flag-ds' || m.kind === 'flag-be') {
+        const arrow = m.offscreen
+          ? `<div class="iff-edge-arrow" style="transform:rotate(${((m.edgeAngleRad * 180) / Math.PI + 90).toFixed(1)}deg)">▲</div>`
+          : '';
+        el.innerHTML = `${arrow}<div class="iff-flag-tag">${escapeHtml(m.label)} · ${m.distM}m</div>`;
+      } else {
+        // Enemy or Practice Drone — progressive LOD so distant enemies never stack into text soup!
+        // > 260m: crisp glowing red diamond only; 140..260m: diamond + HP + distance; <= 140m (or flag carrier): full nameplate!
+        const hpW = Math.round(m.hpRatio * 100);
+        if (m.offscreen) {
+          const deg = ((m.edgeAngleRad * 180) / Math.PI + 90).toFixed(1);
+          el.innerHTML = `
+            <div class="iff-edge-arrow enemy" style="transform:rotate(${deg}deg)">▲</div>
+            <div class="iff-dist enemy">${m.carryingFlag ? 'FLAG ' : ''}${m.distM}m</div>
+          `;
+        } else if (m.distM > 260 && !m.carryingFlag) {
+          el.innerHTML = '<div class="iff-diamond far"></div>';
+        } else if (m.distM > 140 && !m.carryingFlag) {
+          el.innerHTML = `
+            <div class="iff-dist enemy">${m.distM}m</div>
+            <div class="iff-hp-track"><div class="iff-hp-fill" style="width:${hpW}%"></div></div>
+            <div class="iff-diamond"></div>
+          `;
+        } else {
+          el.innerHTML = `
+            ${m.carryingFlag ? '<div class="iff-carrier-badge">FLAG CARRIER</div>' : ''}
+            <div class="iff-name">${escapeHtml(m.label)} <span>${m.distM}m</span></div>
+            <div class="iff-hp-track"><div class="iff-hp-fill" style="width:${hpW}%"></div></div>
+            <div class="iff-diamond"></div>
+          `;
+        }
+      }
+    }
+
+    for (const [id, el] of this.tacticalNodes) {
+      if (!seen.has(id)) {
+        el.remove();
+        this.tacticalNodes.delete(id);
+      }
+    }
+  }
+
+  private drawTacticalRadar(world: GameWorld, nowMs: number): void {
+    const ctx = this.radarCtx;
+    if (!ctx) return;
+    const size = this.elRadarCanvas.width;
+    const cx = size * 0.5;
+    const cy = size * 0.5;
+    const rad = cx - 4;
+    const rangeM = 280; // 280m tactical radius covers the whole valley around you!
+
+    ctx.clearRect(0, 0, size, size);
+
+    // Translucent circular glass backdrop
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(6, 15, 28, 0.72)';
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(77, 240, 255, 0.36)';
+    ctx.stroke();
+    ctx.clip();
+
+    // Subtle range rings & crosshair axes
+    ctx.strokeStyle = 'rgba(77, 240, 255, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad * 0.48, 0, Math.PI * 2);
+    ctx.moveTo(cx, cy - rad);
+    ctx.lineTo(cx, cy + rad);
+    ctx.moveTo(cx - rad, cy);
+    ctx.lineTo(cx + rad, cy);
+    ctx.stroke();
+
+    // Player forward FOV wedge ("UP = where you are looking!")
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, rad, -Math.PI * 0.5 - 0.58, -Math.PI * 0.5 + 0.58);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(56, 232, 255, 0.1)';
+    ctx.fill();
+
+    const h = world.getHuman();
+    // Forward direction in XZ from yaw: fwd = (-sin(yaw), -cos(yaw)), right = (cos(yaw), -sin(yaw))
+    const sinY = Math.sin(h.yaw);
+    const cosY = Math.cos(h.yaw);
+    const fwdX = -sinY;
+    const fwdZ = -cosY;
+    const rightX = cosY;
+    const rightZ = -sinY;
+
+    const toRadar = (wx: number, wz: number): { x: number; y: number } => {
+      const dx = wx - h.pos.x;
+      const dz = wz - h.pos.z;
+      const localRight = dx * rightX + dz * rightZ;
+      const localFwd = dx * fwdX + dz * fwdZ;
+      const d = Math.hypot(localRight, localFwd);
+      const clamped = Math.min(d, rangeM);
+      const scale = d > 0.001 ? ((clamped / rangeM) * (rad - 6)) / d : 0;
+      return {
+        x: cx + localRight * scale,
+        y: cy - localFwd * scale,
+      };
+    };
+
+    // CTF Flags
+    if (world.config.mode === 'ctf') {
+      for (let t = 0; t < 2; t++) {
+        const f = world.flags[t as 0 | 1];
+        const pt = toRadar(f.pos.x, f.pos.z);
+        ctx.fillStyle = t === 0 ? '#38e8ff' : '#ff365d';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1;
+        ctx.fillRect(pt.x - 3.5, pt.y - 3.5, 7, 7);
+        ctx.strokeRect(pt.x - 3.5, pt.y - 3.5, 7, 7);
+      }
+    }
+
+    // Practice Drones
+    for (let i = 0; i < world.drones.length; i++) {
+      const dr = world.drones[i];
+      if (dr.hp <= 0) continue;
+      const pt = toRadar(dr.pos.x, dr.pos.z);
+      ctx.fillStyle = '#ffb84d';
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Players (Teammates = small cyan dot; Enemies = bright red diamond with crisp dark outline!)
+    const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.01);
+    for (let i = 0; i < world.players.length; i++) {
+      const pl = world.players[i];
+      if (!pl.alive || pl.isHuman) continue;
+      const pt = toRadar(pl.pos.x, pl.pos.z);
+      const isEnemy = pl.team !== h.team;
+      if (isEnemy) {
+        if (pl.carryingFlagTeam !== null) {
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 6 + pulse * 3, 0, Math.PI * 2);
+          ctx.strokeStyle = '#ffcf4d';
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+        }
+        ctx.fillStyle = '#ff264c';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(pt.x, pt.y - 4.6);
+        ctx.lineTo(pt.x + 4.4, pt.y);
+        ctx.lineTo(pt.x, pt.y + 4.6);
+        ctx.lineTo(pt.x - 4.4, pt.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = 'rgba(56, 232, 255, 0.82)';
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Center player chevron
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 5);
+    ctx.lineTo(cx + 3.8, cy + 4);
+    ctx.lineTo(cx, cy + 2);
+    ctx.lineTo(cx - 3.8, cy + 4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
   private renderVgsFeed(): void {
     this.elVgsFeed.innerHTML = this.vgsFeed
       .map(
@@ -407,6 +623,8 @@ export class HudController {
 
   private mountHud(): void {
     this.hudRoot.innerHTML = `
+      <div class="tactical-layer" id="bp-tactical-layer"></div>
+
       <div class="crosshair" id="bp-crosshair">
         <div class="crosshair-ring"></div>
         <div class="crosshair-dot"></div>
@@ -420,6 +638,10 @@ export class HudController {
       </div>
 
       <div class="hud-pills-bar" id="bp-hints"></div>
+
+      <div class="radar-wrap" aria-hidden="true">
+        <canvas id="bp-radar" width="124" height="124"></canvas>
+      </div>
 
       <div class="accolade-banner" id="bp-accolade">
         <div id="bp-accolade-main"></div>
@@ -461,6 +683,9 @@ export class HudController {
       </div>
     `;
 
+    this.elTacticalLayer = this.hudRoot.querySelector('#bp-tactical-layer') as HTMLElement;
+    this.elRadarCanvas = this.hudRoot.querySelector('#bp-radar') as HTMLCanvasElement;
+    this.radarCtx = this.elRadarCanvas.getContext('2d');
     this.elCrosshair = this.hudRoot.querySelector('#bp-crosshair') as HTMLElement;
     this.elReloadWrap = this.hudRoot.querySelector('#bp-reload-wrap') as HTMLElement;
     this.elReloadFill = this.hudRoot.querySelector('#bp-reload-fill') as HTMLElement;
@@ -683,14 +908,14 @@ export class HudController {
 
           <h2 style="margin-top:16px">How To Fly (Quick Guide)</h2>
           <div class="controls-grid">
-            <div><strong>${escapeHtml(fmt('ski'))} / SPACE</strong> Hold to Ski</div>
             <div><strong>${escapeHtml(fmt('toggleSki'))} / Z</strong> Toggle Auto-Ski</div>
-            <div><strong>${escapeHtml(fmt('jet'))} / RMB</strong> Jetpack Up</div>
-            <div><strong>${escapeHtml(fmt('downjet'))} / SHIFT</strong> Downjet Dive</div>
+            <div><strong>${escapeHtml(fmt('ski'))} / SPACE</strong> Hold Slide-Ski</div>
+            <div><strong>${escapeHtml(fmt('jet'))} / RMB</strong> Jetpack UP</div>
+            <div><strong>${escapeHtml(fmt('downjet'))} / SHIFT</strong> Downjet DOWN</div>
             <div><strong>${escapeHtml(fmt('fire'))} / LMB</strong> Fire Weapon</div>
-            <div><strong>${escapeHtml(fmt('jump'))} / C</strong> Hop / Jump</div>
-            <div><strong>${escapeHtml(fmt('grenade'))} / G</strong> Nitron Boost</div>
-            <div><strong>R-STICK / MOUSE</strong> Free 3D Aim</div>
+            <div><strong>${escapeHtml(fmt('grenade'))} / G</strong> Nitron / Frag</div>
+            <div><strong>${escapeHtml(fmt('jump'))} / C</strong> Jump / Hop</div>
+            <div><strong>${escapeHtml(fmt('swapWeapon'))} / 1-2</strong> Swap Weapon</div>
           </div>
         </section>
 
@@ -747,6 +972,103 @@ export class HudController {
     `;
   }
 
+  private renderControllerDiagramSvg(b: ControlBindings, fam: ResolvedPromptFamily): string {
+    const fmt = (act: GameAction) =>
+      b.gamepad[act][0] ? formatGamepadBinding(b.gamepad[act][0], fam) : '—';
+    const moveStick = b.southpawSticks ? 'R-STICK' : 'L-STICK';
+    const aimStick = b.southpawSticks ? 'L-STICK' : 'R-STICK';
+
+    // Map each physical zone dynamically from active bindings so presets update the diagram live!
+    const actionForBtn = (btnIdx: number, fallback: string): string => {
+      const shortNames: Record<GameAction, string> = {
+        ski: 'HOLD SKI',
+        toggleSki: 'AUTO-SKI',
+        jet: 'JET UP',
+        downjet: 'DOWNJET',
+        jump: 'JUMP',
+        fire: 'FIRE',
+        grenade: 'NITRON',
+        pack: 'PACK',
+        swapWeapon: 'SWAP WEP',
+        throwFlag: 'PASS FLAG',
+        camera: '3RD CAM',
+        menu: 'MENU',
+        respawn: 'RESPAWN',
+        vgsShazbot: 'SHAZBOT',
+        vgsWoohoo: 'WOOHOO',
+      };
+      for (const act of GAME_ACTIONS) {
+        if (b.gamepad[act.id]?.some((g) => g.kind === 'button' && g.index === btnIdx)) {
+          return shortNames[act.id];
+        }
+      }
+      return fallback;
+    };
+
+    const gLabel = (idx: number) => formatGamepadBinding({ kind: 'button', index: idx }, fam);
+
+    return `
+      <div class="gp-diagram-card">
+        <div class="gp-diagram-header">
+          <strong>ACTIVE LAYOUT MAP</strong>
+          <span>Left Side = Flight &amp; Ski · Right Side = Combat &amp; Aim</span>
+        </div>
+        <svg class="gp-diagram-svg" viewBox="0 0 760 212" role="img" aria-label="Controller button map">
+          <!-- Controller silhouette -->
+          <path d="M250,62 C250,44 272,34 300,34 L460,34 C488,34 510,44 510,62 L528,144 C534,174 510,192 486,184 L452,162 C442,155 430,152 418,152 L342,152 C330,152 318,155 308,162 L274,184 C250,192 226,174 232,144 Z" fill="rgba(16,34,58,0.92)" stroke="rgba(56,232,255,0.48)" stroke-width="2" />
+          <!-- Triggers & Bumpers -->
+          <rect x="262" y="16" width="54" height="14" rx="6" fill="rgba(56,232,255,0.22)" stroke="#38e8ff" stroke-width="1.5" />
+          <rect x="444" y="16" width="54" height="14" rx="6" fill="rgba(255,184,77,0.22)" stroke="#ffb84d" stroke-width="1.5" />
+          <rect x="266" y="34" width="46" height="9" rx="4" fill="rgba(56,232,255,0.35)" />
+          <rect x="448" y="34" width="46" height="9" rx="4" fill="rgba(255,184,77,0.35)" />
+          <!-- Touchpad / center -->
+          <rect x="342" y="44" width="76" height="36" rx="6" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.2)" />
+          <!-- D-Pad -->
+          <rect x="275" y="76" width="14" height="40" rx="3" fill="rgba(255,255,255,0.16)" />
+          <rect x="262" y="89" width="40" height="14" rx="3" fill="rgba(255,255,255,0.16)" />
+          <!-- Sticks -->
+          <circle cx="332" cy="126" r="19" fill="rgba(56,232,255,0.18)" stroke="#38e8ff" stroke-width="2" />
+          <circle cx="428" cy="126" r="19" fill="rgba(255,184,77,0.18)" stroke="#ffb84d" stroke-width="2" />
+          <!-- Face buttons -->
+          <circle cx="478" cy="74" r="9" fill="rgba(255,255,255,0.15)" stroke="#92b2cc" />
+          <circle cx="497" cy="92" r="9" fill="rgba(56,232,255,0.22)" stroke="#38e8ff" />
+          <circle cx="478" cy="110" r="9" fill="rgba(68,242,142,0.22)" stroke="#44f28e" />
+          <circle cx="459" cy="92" r="9" fill="rgba(255,255,255,0.15)" stroke="#92b2cc" />
+
+          <!-- Left callouts -->
+          <line x1="262" y1="22" x2="200" y2="22" stroke="#38e8ff" stroke-width="1.2" />
+          <text x="192" y="26" text-anchor="end" class="svg-lbl-cyan">${escapeHtml(gLabel(6))} · ${escapeHtml(actionForBtn(6, 'JET UP'))}</text>
+
+          <line x1="266" y1="39" x2="200" y2="52" stroke="#ffb84d" stroke-width="1.2" />
+          <text x="192" y="56" text-anchor="end" class="svg-lbl-amber">${escapeHtml(gLabel(4))} · ${escapeHtml(actionForBtn(4, 'DOWNJET'))}</text>
+
+          <line x1="262" y1="96" x2="200" y2="96" stroke="#92b2cc" stroke-width="1.2" />
+          <text x="192" y="94" text-anchor="end" class="svg-lbl-dim">D-PAD ↑ Flag · ↓ 3P Cam</text>
+          <text x="192" y="109" text-anchor="end" class="svg-lbl-dim">← Woohoo · → Shazbot!</text>
+
+          <line x1="316" y1="136" x2="200" y2="152" stroke="#38e8ff" stroke-width="1.2" />
+          <text x="192" y="149" text-anchor="end" class="svg-lbl-cyan">${escapeHtml(moveStick)} · MOVE / CARVE</text>
+          <text x="192" y="165" text-anchor="end" class="svg-lbl-green">${escapeHtml(gLabel(10))} CLICK · ${escapeHtml(actionForBtn(10, 'AUTO-SKI'))}</text>
+
+          <!-- Right callouts -->
+          <line x1="498" y1="22" x2="560" y2="22" stroke="#ff3b5c" stroke-width="1.2" />
+          <text x="568" y="26" text-anchor="start" class="svg-lbl-red">${escapeHtml(gLabel(7))} · ${escapeHtml(actionForBtn(7, 'FIRE'))}</text>
+
+          <line x1="494" y1="39" x2="560" y2="52" stroke="#ffb84d" stroke-width="1.2" />
+          <text x="568" y="56" text-anchor="start" class="svg-lbl-amber">${escapeHtml(gLabel(5))} · ${escapeHtml(actionForBtn(5, 'NITRON'))}</text>
+
+          <line x1="506" y1="92" x2="560" y2="88" stroke="#38e8ff" stroke-width="1.2" />
+          <text x="568" y="84" text-anchor="start" class="svg-lbl-cyan">${escapeHtml(gLabel(3))} ${escapeHtml(actionForBtn(3, 'SWAP'))} · ${escapeHtml(gLabel(1))} ${escapeHtml(actionForBtn(1, 'HOLD SKI'))}</text>
+          <text x="568" y="101" text-anchor="start" class="svg-lbl-green">${escapeHtml(gLabel(0))} ${escapeHtml(actionForBtn(0, 'JUMP'))} · ${escapeHtml(gLabel(2))} ${escapeHtml(actionForBtn(2, 'PACK'))}</text>
+
+          <line x1="444" y1="136" x2="560" y2="152" stroke="#ffb84d" stroke-width="1.2" />
+          <text x="568" y="149" text-anchor="start" class="svg-lbl-amber">${escapeHtml(aimStick)} · FREE 3D AIM</text>
+          <text x="568" y="165" text-anchor="start" class="svg-lbl-dim">${escapeHtml(fmt('menu'))} · MENU</text>
+        </svg>
+      </div>
+    `;
+  }
+
   private renderControllerTab(): string {
     const b = this.callbacks.getBindings();
     const ds = this.callbacks.getDualSenseStatus();
@@ -766,6 +1088,8 @@ export class HudController {
           ? `<div class="gp-capture-banner">LISTENING FOR "${escapeHtml(GAME_ACTIONS.find((a) => a.id === this.capturingAction)?.label ?? this.capturingAction)}" — Press any button, trigger, or stick direction (ESC to cancel)...</div>`
           : ''
       }
+
+      ${this.renderControllerDiagramSvg(b, fam)}
 
       <div class="modal-grid two-col">
         <section class="card">
@@ -788,6 +1112,9 @@ export class HudController {
           <div class="btn-row" style="margin-top:8px">
             <button type="button" class="btn${b.controllerAimAssist ? ' selected' : ''}" data-gp-toggle="controllerAimAssist" data-focus-id="toggle-aimAssist">
               AIM ASSIST: ${b.controllerAimAssist ? 'ON' : 'OFF'}
+            </button>
+            <button type="button" class="btn${b.autoSkiOnSpawn ? ' selected' : ''}" data-gp-toggle="autoSkiOnSpawn" data-focus-id="toggle-autoSkiSpawn">
+              AUTO-SKI AT SPAWN: ${b.autoSkiOnSpawn ? 'ON' : 'OFF'}
             </button>
             <button type="button" class="btn${b.invertY ? ' selected' : ''}" data-gp-toggle="invertY" data-focus-id="toggle-invertY">
               INVERT Y: ${b.invertY ? 'ON' : 'OFF'}
@@ -958,7 +1285,7 @@ export class HudController {
         }
 
         <div class="modal-footer">
-          <span class="brand-sub">L1 / SPACE Ski · L3 Auto-Ski · L2 / RMB Jet · R1 / SHIFT Downjet · R2 / LMB Fire</span>
+          <span class="brand-sub">FPS Standard: L3 Auto-Ski · ○ Slide-Ski · L2 Jet UP · L1 Downjet · R2 Fire · R1 Nitron · ✕ Jump</span>
           <form method="dialog" class="btn-row">
             <button class="btn" value="restart" data-focus-id="btn-restart">RESTART MATCH</button>
             <button class="btn primary" value="deploy" data-focus-id="btn-play-footer">DROP IN</button>
@@ -1120,7 +1447,8 @@ export class HudController {
           | 'invertY'
           | 'southpawSticks'
           | 'hapticsEnabled'
-          | 'controllerAimAssist';
+          | 'controllerAimAssist'
+          | 'autoSkiOnSpawn';
         const next = cloneBindings(this.callbacks.getBindings());
         next[key] = !next[key];
         this.callbacks.onUpdateBindings(next);

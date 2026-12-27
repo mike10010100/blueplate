@@ -179,6 +179,9 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
       input.setLookAngles(h.yaw, h.pitch);
     } else {
       world.setHumanLoadout(sel.armorClass, sel.pack, sel.weapons);
+      if (input.isUsingGamepad() && input.getBindings().autoSkiOnSpawn) {
+        input.resetAutoSki();
+      }
     }
     input.setMenuOpen(false);
     input.requestPointerLock();
@@ -392,6 +395,7 @@ function frame(nowMs: number): void {
   });
 
   renderer.render(world, frameDt);
+  const tacticalMarkers = hud.isMenuOpen() ? [] : renderer.computeTacticalMarkers(world);
   hud.update(
     world,
     vgs,
@@ -399,6 +403,7 @@ function frame(nowMs: number): void {
     input.isUsingGamepad(),
     input.getPromptFamily(),
     input.isAutoSkiActive(),
+    tacticalMarkers,
   );
 
   requestAnimationFrame(frame);

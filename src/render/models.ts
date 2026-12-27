@@ -10,11 +10,6 @@ export interface PlayerVisualRig {
   shieldShell: THREE.Mesh;
   skiGlowL: THREE.Mesh;
   skiGlowR: THREE.Mesh;
-  iffSprite: THREE.Sprite;
-  iffCanvas: HTMLCanvasElement;
-  iffTex: THREE.CanvasTexture;
-  lastHpRatio: number;
-  lastCarrying: boolean;
 }
 
 export interface ViewmodelRig {
@@ -29,147 +24,129 @@ export interface ViewmodelRig {
   muzzleLight: THREE.PointLight;
 }
 
-function drawIffBadge(
-  canvas: HTMLCanvasElement,
-  handle: string,
-  team: 0 | 1,
-  hpRatio: number,
-  carryingFlag: boolean,
-): void {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-  const color = team === 0 ? '#38e8ff' : '#ff4066';
-  // Crisp directional diamond IFF chevron
-  ctx.fillStyle = carryingFlag ? '#44ff99' : color;
-  ctx.beginPath();
-  ctx.moveTo(128, 56);
-  ctx.lineTo(142, 42);
-  ctx.lineTo(128, 28);
-  ctx.lineTo(114, 42);
-  ctx.closePath();
-  ctx.fill();
-
-  // Nameplate + HP bar
-  ctx.font = 'bold 18px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#04101d';
-  ctx.fillText(handle.slice(0, 14), 129, 21);
-  ctx.fillStyle = carryingFlag ? '#7dffb3' : '#eef8ff';
-  ctx.fillText(handle.slice(0, 14), 128, 20);
-
-  ctx.fillStyle = 'rgba(4, 16, 29, 0.8)';
-  ctx.fillRect(78, 60, 100, 8);
-  ctx.fillStyle = hpRatio < 0.3 ? '#ff4066' : color;
-  ctx.fillRect(79, 61, Math.round(98 * Math.max(0, Math.min(1, hpRatio))), 6);
-}
-
 /**
  * Sculpted Multi-Part Sci-Fi Exo-Suit Armor (Light Pathfinder / Medium Soldier / Heavy Juggernaut)
- * with faceted alloy plating, glowing visors, winged jetpacks, Downjet shoulder thrusters,
- * illuminated hover-ski blades, and crisp 3D IFF chevron + health bars readable at 300m!
+ * High-contrast silhouettes against alpine snow:
+ * - Diamond Sword (Friendly): Deep navy + gleaming ice-silver plates + cyan emitters
+ * - Blood Eagle (Enemy): Stark jet-obsidian chassis + blazing crimson-red glowing plates & visor!
  */
 export function buildPlayerVisualRig(p: PlayerState): PlayerVisualRig {
   const g = new THREE.Group();
   const isDs = p.team === 0;
-  const accentHex = isDs ? 0x00e8ff : 0xff365d;
-  const primaryHex = isDs ? 0x1d4368 : 0x6b2033;
-  const plateHex = isDs ? 0xb4d5ec : 0xdec2c8;
-  const scale = p.armorClass === 'heavy' ? 1.28 : p.armorClass === 'medium' ? 1.08 : 0.94;
+  const accentHex = isDs ? 0x00e8ff : 0xff1e44;
+  const primaryHex = isDs ? 0x16385a : 0x171922;
+  const plateHex = isDs ? 0xbfdcf2 : 0xd92644;
+  // Slightly bolder competitive silhouette scale so players read crisply across the valley
+  const scale = (p.armorClass === 'heavy' ? 1.32 : p.armorClass === 'medium' ? 1.14 : 1.02) * 1.12;
 
   const baseMat = createFacetAlloyMaterial({
     color: primaryHex,
     metallic: 0.45,
-    specStrength: 0.55,
+    specStrength: 0.52,
+    rimStrength: isDs ? 0.35 : 0.65,
   });
   const plateMat = createFacetAlloyMaterial({
     color: plateHex,
-    metallic: 0.35,
+    emissive: isDs ? 0x051828 : 0x450512,
+    metallic: 0.32,
     specStrength: 0.65,
+    rimStrength: isDs ? 0.4 : 0.72,
   });
   const glowMat = new THREE.MeshBasicMaterial({ color: accentHex });
 
   // Tapered armored torso + chest V-plate
   const torso = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.48 * scale, 0.36 * scale, 0.96 * scale, 6),
+    new THREE.CylinderGeometry(0.5 * scale, 0.38 * scale, 0.98 * scale, 6),
     baseMat,
   );
   torso.position.y = 1.28 * scale;
   g.add(torso);
 
   const chest = new THREE.Mesh(
-    new THREE.BoxGeometry(0.86 * scale, 0.56 * scale, 0.56 * scale),
+    new THREE.BoxGeometry(0.92 * scale, 0.6 * scale, 0.6 * scale),
     plateMat,
   );
   chest.position.set(0, 1.44 * scale, -0.08 * scale);
   g.add(chest);
 
-  const coreLight = new THREE.Mesh(new THREE.OctahedronGeometry(0.16 * scale, 0), glowMat);
-  coreLight.position.set(0, 1.46 * scale, -0.37 * scale);
+  const coreLight = new THREE.Mesh(new THREE.OctahedronGeometry(0.22 * scale, 0), glowMat);
+  coreLight.position.set(0, 1.46 * scale, -0.4 * scale);
   g.add(coreLight);
 
-  // Angled shoulder pauldrons
-  const pauldronGeo = new THREE.BoxGeometry(0.42 * scale, 0.34 * scale, 0.58 * scale);
+  // Bold high-contrast angled shoulder pauldrons with glowing trim strips
+  const pauldronGeo = new THREE.BoxGeometry(0.46 * scale, 0.38 * scale, 0.62 * scale);
   const pL = new THREE.Mesh(pauldronGeo, plateMat);
-  pL.position.set(-0.62 * scale, 1.66 * scale, 0);
+  pL.position.set(-0.66 * scale, 1.68 * scale, 0);
   pL.rotation.z = 0.28;
   const pR = pL.clone();
-  pR.position.x = 0.62 * scale;
+  pR.position.x = 0.66 * scale;
   pR.rotation.z = -0.28;
   g.add(pL, pR);
 
+  const shoulderBeaconGeo = new THREE.BoxGeometry(0.48 * scale, 0.1 * scale, 0.66 * scale);
+  const bL = new THREE.Mesh(shoulderBeaconGeo, glowMat);
+  bL.position.set(-0.66 * scale, 1.88 * scale, 0);
+  bL.rotation.z = 0.28;
+  const bR = bL.clone();
+  bR.position.x = 0.66 * scale;
+  bR.rotation.z = -0.28;
+  g.add(bL, bR);
+
   // Sleek visor helmet
-  const helm = new THREE.Mesh(new THREE.OctahedronGeometry(0.32 * scale, 1), plateMat);
-  helm.position.set(0, 2.02 * scale, -0.02);
+  const helm = new THREE.Mesh(new THREE.OctahedronGeometry(0.34 * scale, 1), plateMat);
+  helm.position.set(0, 2.04 * scale, -0.02);
   g.add(helm);
   const visor = new THREE.Mesh(
-    new THREE.BoxGeometry(0.42 * scale, 0.14 * scale, 0.16 * scale),
+    new THREE.BoxGeometry(0.46 * scale, 0.16 * scale, 0.18 * scale),
     glowMat,
   );
-  visor.position.set(0, 2.02 * scale, -0.24 * scale);
+  visor.position.set(0, 2.04 * scale, -0.26 * scale);
   g.add(visor);
 
   // Sculpted winged jetpack
   const jetpack = new THREE.Mesh(
-    new THREE.BoxGeometry(0.66 * scale, 0.78 * scale, 0.34 * scale),
+    new THREE.BoxGeometry(0.68 * scale, 0.8 * scale, 0.36 * scale),
     baseMat,
   );
-  jetpack.position.set(0, 1.38 * scale, 0.38 * scale);
+  jetpack.position.set(0, 1.38 * scale, 0.4 * scale);
   g.add(jetpack);
 
-  const wingGeo = new THREE.BoxGeometry(0.72 * scale, 0.16 * scale, 0.28 * scale);
+  const wingGeo = new THREE.BoxGeometry(0.78 * scale, 0.18 * scale, 0.3 * scale);
   const wL = new THREE.Mesh(wingGeo, plateMat);
-  wL.position.set(-0.56 * scale, 1.56 * scale, 0.44 * scale);
+  wL.position.set(-0.6 * scale, 1.58 * scale, 0.46 * scale);
   wL.rotation.z = 0.35;
   const wR = wL.clone();
-  wR.position.x = 0.56 * scale;
+  wR.position.x = 0.6 * scale;
   wR.rotation.z = -0.35;
   g.add(wL, wR);
 
   // Articulated legs + glowing hover-ski blades!
-  const legGeo = new THREE.BoxGeometry(0.28 * scale, 0.82 * scale, 0.34 * scale);
+  const legGeo = new THREE.BoxGeometry(0.3 * scale, 0.84 * scale, 0.36 * scale);
   const legL = new THREE.Mesh(legGeo, baseMat);
-  legL.position.set(-0.24 * scale, 0.46 * scale, 0);
+  legL.position.set(-0.25 * scale, 0.46 * scale, 0);
   const legR = legL.clone();
-  legR.position.x = 0.24 * scale;
+  legR.position.x = 0.25 * scale;
   g.add(legL, legR);
 
-  const skiMat = new THREE.MeshBasicMaterial({ color: 0x6df8ff });
-  const skiGeo = new THREE.BoxGeometry(0.26 * scale, 0.1, 0.92 * scale);
+  const skiMat = new THREE.MeshBasicMaterial({ color: isDs ? 0x6df8ff : 0xff4066 });
+  const skiGeo = new THREE.BoxGeometry(0.28 * scale, 0.12, 0.96 * scale);
   const skiGlowL = new THREE.Mesh(skiGeo, skiMat);
-  skiGlowL.position.set(-0.24 * scale, 0.06, -0.1);
+  skiGlowL.position.set(-0.25 * scale, 0.07, -0.1);
   const skiGlowR = skiGlowL.clone();
-  skiGlowR.position.x = 0.24 * scale;
+  skiGlowR.position.x = 0.25 * scale;
   g.add(skiGlowL, skiGlowR);
 
-  // Twin Jetpack exhaust cones
+  // Twin Jetpack exhaust cones (team-colored so flying enemies blaze red-orange across the sky!)
   const jetFlame = new THREE.Group();
-  const coneGeo = new THREE.ConeGeometry(0.18 * scale, 1.75, 8);
-  const jetMat = new THREE.MeshBasicMaterial({ color: 0x55f6ff, transparent: true, opacity: 0.9 });
+  const coneGeo = new THREE.ConeGeometry(0.2 * scale, 1.9, 8);
+  const jetMat = new THREE.MeshBasicMaterial({
+    color: isDs ? 0x55f6ff : 0xff4d36,
+    transparent: true,
+    opacity: 0.92,
+  });
   const jL = new THREE.Mesh(coneGeo, jetMat);
   jL.rotation.x = Math.PI;
-  jL.position.set(-0.22 * scale, 0.32, 0.44 * scale);
+  jL.position.set(-0.22 * scale, 0.32, 0.46 * scale);
   const jR = jL.clone();
   jR.position.x = 0.22 * scale;
   jetFlame.add(jL, jR);
@@ -179,19 +156,19 @@ export function buildPlayerVisualRig(p: PlayerState): PlayerVisualRig {
   // Twin upward-pointing orange Downjet shoulder thrusters!
   const downjetFlame = new THREE.Group();
   const djMat = new THREE.MeshBasicMaterial({ color: 0xffa629, transparent: true, opacity: 0.92 });
-  const djL = new THREE.Mesh(new THREE.ConeGeometry(0.2 * scale, 1.5, 8), djMat);
-  djL.position.set(-0.34 * scale, 2.38 * scale, 0.3 * scale);
+  const djL = new THREE.Mesh(new THREE.ConeGeometry(0.22 * scale, 1.6, 8), djMat);
+  djL.position.set(-0.36 * scale, 2.4 * scale, 0.32 * scale);
   const djR = djL.clone();
-  djR.position.x = 0.34 * scale;
+  djR.position.x = 0.36 * scale;
   downjetFlame.add(djL, djR);
   downjetFlame.visible = false;
   g.add(downjetFlame);
 
   // Hexagonal Energy Shield shell
   const shieldShell = new THREE.Mesh(
-    new THREE.IcosahedronGeometry(1.42 * scale, 1),
+    new THREE.IcosahedronGeometry(1.48 * scale, 1),
     new THREE.MeshBasicMaterial({
-      color: 0x4df0ff,
+      color: isDs ? 0x4df0ff : 0xff4066,
       wireframe: true,
       transparent: true,
       opacity: 0.42,
@@ -201,19 +178,6 @@ export function buildPlayerVisualRig(p: PlayerState): PlayerVisualRig {
   shieldShell.visible = false;
   g.add(shieldShell);
 
-  // Floating 3D IFF chevron & HP bar sprite readable across the valley!
-  const iffCanvas = document.createElement('canvas');
-  iffCanvas.width = 256;
-  iffCanvas.height = 80;
-  drawIffBadge(iffCanvas, p.handle, p.team, p.hp / p.maxHp, p.carryingFlagTeam !== null);
-  const iffTex = new THREE.CanvasTexture(iffCanvas);
-  const iffSprite = new THREE.Sprite(
-    new THREE.SpriteMaterial({ map: iffTex, transparent: true, depthTest: false }),
-  );
-  iffSprite.position.set(0, 3.1 * scale, 0);
-  iffSprite.scale.set(4.8, 1.5, 1);
-  g.add(iffSprite);
-
   return {
     group: g,
     armorClass: p.armorClass,
@@ -222,23 +186,7 @@ export function buildPlayerVisualRig(p: PlayerState): PlayerVisualRig {
     shieldShell,
     skiGlowL,
     skiGlowR,
-    iffSprite,
-    iffCanvas,
-    iffTex,
-    lastHpRatio: p.hp / p.maxHp,
-    lastCarrying: p.carryingFlagTeam !== null,
   };
-}
-
-export function updatePlayerIffIfNeeded(rig: PlayerVisualRig, p: PlayerState): void {
-  const ratio = p.maxHp > 0 ? Math.round((p.hp / p.maxHp) * 20) / 20 : 0;
-  const carrying = p.carryingFlagTeam !== null;
-  if (ratio !== rig.lastHpRatio || carrying !== rig.lastCarrying) {
-    rig.lastHpRatio = ratio;
-    rig.lastCarrying = carrying;
-    drawIffBadge(rig.iffCanvas, p.handle, p.team, ratio, carrying);
-    rig.iffTex.needsUpdate = true;
-  }
 }
 
 /**

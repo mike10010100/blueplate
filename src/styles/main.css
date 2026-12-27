@@ -363,13 +363,204 @@ body {
 
 .killfeed {
   position: fixed;
-  top: 16px;
+  top: 150px;
   right: 16px;
   display: flex;
   flex-direction: column;
   gap: 5px;
-  width: 320px;
+  width: 300px;
   align-items: flex-end;
+}
+
+/* ==================== SCREEN-SPACE IFF MARKERS, LEAD PIP & RADAR ==================== */
+
+.tactical-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 6;
+}
+
+.iff-marker {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.iff-marker.offscreen {
+  transform: translate(-50%, -50%);
+}
+
+.iff-diamond {
+  width: 11px;
+  height: 11px;
+  transform: rotate(45deg);
+  background: #ff264c;
+  border: 2px solid #ffffff;
+  box-shadow:
+    0 0 10px rgba(255, 38, 76, 0.95),
+    0 1px 4px rgba(0, 0, 0, 0.9);
+}
+
+.iff-diamond.far {
+  width: 9px;
+  height: 9px;
+  border-width: 1.5px;
+  opacity: 0.92;
+}
+
+.iff-drone .iff-diamond {
+  background: #ffb84d;
+  box-shadow:
+    0 0 10px rgba(255, 184, 77, 0.95),
+    0 1px 4px rgba(0, 0, 0, 0.9);
+}
+
+.iff-name {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: #fff2f4;
+  background: rgba(16, 6, 12, 0.78);
+  border: 1px solid rgba(255, 48, 86, 0.72);
+  padding: 1px 6px;
+  border-radius: 4px;
+  text-shadow: 0 1px 2px #000;
+}
+
+.iff-drone .iff-name {
+  border-color: rgba(255, 184, 77, 0.78);
+  color: #fff6df;
+}
+
+.iff-name span {
+  color: #ff8ea2;
+  margin-left: 3px;
+}
+
+.iff-hp-track {
+  width: 44px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  overflow: hidden;
+}
+
+.iff-hp-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #ff264c, #ff708c);
+}
+
+.iff-carrier-badge {
+  font-size: 9px;
+  font-weight: 900;
+  color: #09121e;
+  background: var(--amber);
+  padding: 1px 6px;
+  border-radius: 3px;
+  letter-spacing: 0.08em;
+  box-shadow: 0 0 12px rgba(255, 184, 77, 0.9);
+}
+
+.iff-ally-dot {
+  width: 7px;
+  height: 7px;
+  transform: rotate(45deg);
+  background: rgba(56, 232, 255, 0.82);
+  border: 1px solid rgba(4, 18, 32, 0.9);
+}
+
+.iff-dist {
+  font-size: 9px;
+  font-weight: 800;
+  color: #e4f7ff;
+  text-shadow: 0 1px 3px #000;
+}
+
+.iff-dist.enemy {
+  color: #ff9eb0;
+  background: rgba(18, 5, 10, 0.76);
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 48, 86, 0.65);
+}
+
+.iff-edge-arrow {
+  font-size: 13px;
+  line-height: 1;
+  color: var(--cyan);
+  text-shadow: 0 0 8px rgba(0, 0, 0, 0.95);
+}
+
+.iff-edge-arrow.enemy {
+  color: #ff264c;
+  text-shadow:
+    0 0 10px rgba(255, 38, 76, 0.95),
+    0 1px 3px #000;
+}
+
+.iff-flag-tag {
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: rgba(6, 16, 28, 0.84);
+  border: 1.5px solid var(--cyan);
+  color: #e9fbff;
+  box-shadow: 0 0 12px rgba(56, 232, 255, 0.35);
+}
+
+.iff-flag-be .iff-flag-tag {
+  border-color: #ff365d;
+  color: #ffeaf0;
+  box-shadow: 0 0 14px rgba(255, 54, 93, 0.5);
+}
+
+.iff-marker.iff-lead {
+  transform: translate(-50%, -50%);
+}
+
+.lead-ring {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1.8px dashed rgba(82, 248, 255, 0.88);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 0 10px rgba(56, 232, 255, 0.5);
+}
+
+.lead-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #ffffff;
+}
+
+.radar-wrap {
+  position: fixed;
+  top: 14px;
+  right: 16px;
+  width: 124px;
+  height: 124px;
+  border-radius: 50%;
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.45);
+  z-index: 12;
+}
+
+.radar-wrap canvas {
+  display: block;
+  width: 124px;
+  height: 124px;
 }
 
 .kill-line {
@@ -456,16 +647,16 @@ body {
 .hud-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 9px;
+  gap: 4px;
+  padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(7, 17, 30, 0.7);
+  background: rgba(7, 17, 30, 0.72);
   border: 1px solid rgba(77, 240, 255, 0.28);
   backdrop-filter: blur(6px);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   color: var(--text-main);
 }
 
@@ -716,6 +907,62 @@ dialog::backdrop {
   border-radius: 8px;
   padding: 9px 12px;
   margin-bottom: 12px;
+}
+
+.gp-diagram-card {
+  background: rgba(5, 13, 24, 0.72);
+  border: 1px solid rgba(56, 232, 255, 0.3);
+  border-radius: 12px;
+  padding: 10px 14px 8px;
+  margin-bottom: 12px;
+}
+
+.gp-diagram-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  margin-bottom: 4px;
+}
+
+.gp-diagram-header strong {
+  color: var(--cyan);
+  letter-spacing: 0.1em;
+}
+
+.gp-diagram-header span {
+  color: var(--text-dim);
+}
+
+.gp-diagram-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.svg-lbl-cyan {
+  fill: #5ef2ff;
+}
+
+.svg-lbl-amber {
+  fill: #ffc15a;
+}
+
+.svg-lbl-red {
+  fill: #ff5978;
+}
+
+.svg-lbl-green {
+  fill: #5ff5a2;
+}
+
+.svg-lbl-dim {
+  fill: #9ab8d0;
+  font-size: 10.5px;
 }
 
 .remap-list {

@@ -15,9 +15,23 @@ import {
   buildViewmodelRig,
   type PlayerVisualRig,
   syncViewmodelWeaponStyle,
-  updatePlayerIffIfNeeded,
   type ViewmodelRig,
 } from './models';
+
+export interface TacticalScreenMarker {
+  id: string;
+  kind: 'enemy' | 'ally' | 'drone' | 'flag-ds' | 'flag-be' | 'lead';
+  label: string;
+  distM: number;
+  hpRatio: number;
+  carryingFlag: boolean;
+  /** Screen coordinates in [0..1] viewport space (clamped to border when offscreen) */
+  sx: number;
+  sy: number;
+  offscreen: boolean;
+  edgeAngleRad: number;
+}
+
 import {
   ALPINE_FOG_COLOR,
   ALPINE_FOG_DENSITY,
@@ -107,6 +121,9 @@ export class BlueplateRenderer {
   private cameraRoll = 0;
   private downjetTint = 0;
   private elapsedSec = 0;
+  private tmpProj = new THREE.Vector3();
+  private tmpCamFwd = new THREE.Vector3();
+  private tmpToTarget = new THREE.Vector3();
 
   thirdPerson = false;
   reducedMotion = false;
@@ -566,15 +583,6 @@ export class BlueplateRenderer {
         if (p.downjetting) {
           rig.downjetFlame.scale.y = 0.85 + Math.cos(world.timeSec * 52 + p.id) * 0.25;
         }
-
-        // Hide self IFF nameplate in 3rd-person, scale distant bots so targets read cleanly across 300m
-        rig.iffSprite.visible = !p.isHuman;
-        if (!p.isHuman) {
-          updatePlayerIffIfNeeded(rig, p);
-          const dist = this.camera.position.distanceTo(rig.group.position);
-          const iffScale = clamp(dist * 0.048, 3.6, 16.5);
-          rig.iffSprite.scale.set(iffScale, iffScale * 0.3125, 1);
-        }
       }
     }
     for (const [id, rig] of this.playerRigs) {
@@ -655,5 +663,209 @@ export class BlueplateRenderer {
       this.renderer.render(this.scene, this.camera);
       this.runBloomAndComposite(speedKmh, human.downjetting);
     }
+  }
+
+  /**
+   * Project all live enemies, teammates, practice drones, CTF flags, and an optional
+   * Spinfusor/projectile ballistic lead pip into crisp 2D screen-space HUD coordinates!
+   */
+  computeTacticalMarkers(world: GameWorld): TacticalScreenMarker[] {
+    const out: TacticalScreenMarker[] = [];
+    const human = world.getHuman();
+    this.camera.updateMatrixWorld();
+    this.camera.getWorldDirection(this.tmpCamFwd);
+
+    const projectPoint = (
+      wx: number,
+      wy: number,
+      wz: number,
+    ): { sx: number; sy: number; offscreen: boolean; edgeAngleRad: number; distM: number } => {
+      this.tmpToTarget.set(
+        wx - this.camera.position.x,
+        wy - this.camera.position.y,
+        wz - this.camera.position.z,
+      );
+      const distM = this.tmpToTarget.length();
+      const inFront = this.tmpToTarget.dot(this.tmpCamFwd) > 0.2;
+
+      this.tmpProj.set(wx, wy, wz).project(this.camera);
+      let nx = this.tmpProj.x;
+      let ny = this.tmpProj.y;
+
+      if (!inFront) {
+        nx = -nx;
+        ny = -ny;
+      }
+
+      const offscreen = !inFront || Math.abs(nx) > 0.94 || Math.abs(ny) > 0.86;
+      let cx = nx;
+      let cy = ny;
+      if (offscreen) {
+        const mag = Math.max(0.001, Math.hypot(nx, ny));
+        const marginX = 0.88;
+        const marginY = 0.72; // Keeps clamped offscreen pointers clear of top scoreboard & bottom HUD!
+        const scale = Math.min(
+          marginX / Math.max(0.001, Math.abs(nx)),
+          marginY / Math.max(0.001, Math.abs(ny)),
+        );
+        if (inFront && scale < 1) {
+          cx = nx * scale;
+          cy = ny * scale;
+        } else {
+          cx = (nx / mag) * marginX;
+          cy = (ny / mag) * marginY;
+        }
+      }
+
+      const sx = clamp((cx + 1) * 0.5, 0.06, 0.92);
+      const sy = clamp((1 - cy) * 0.5, 0.14, 0.82);
+      const edgeAngleRad = Math.atan2(-cy, cx);
+      return { sx, sy, offscreen, edgeAngleRad, distM };
+    };
+
+    // Track closest-to-crosshair enemy/drone for subtle Spinfusor ballistic lead pip!
+    const activeWep = WEAPONS[human.weapons[human.activeSlot]];
+    let bestLeadScore = Number.POSITIVE_INFINITY;
+    let bestLeadTarget: {
+      x: number;
+      y: number;
+      z: number;
+      vx: number;
+      vy: number;
+      vz: number;
+      dist: number;
+    } | null = null;
+
+    // 1. Players (Enemies = bold red diamonds + offscreen arrows for close threats/carriers; Allies = subtle cyan)
+    for (let i = 0; i < world.players.length; i++) {
+      const p = world.players[i];
+      if (!p.alive || p.isHuman) continue;
+      const isEnemy = p.team !== human.team;
+      const proj = projectPoint(p.pos.x, p.pos.y + 3.0, p.pos.z);
+
+      // Show offscreen edge pointer for enemies within 220m OR carrying flag; skip offscreen allies
+      const showOffscreen = isEnemy && (p.carryingFlagTeam !== null || proj.distM < 220);
+      if (proj.offscreen && !showOffscreen) continue;
+      if (!isEnemy && proj.distM > 360) continue;
+
+      out.push({
+        id: `p-${p.id}`,
+        kind: isEnemy ? 'enemy' : 'ally',
+        label: p.carryingFlagTeam !== null ? `FLAG · ${p.handle}` : p.handle,
+        distM: Math.round(proj.distM),
+        hpRatio: clamp(p.hp / Math.max(1, p.maxHp), 0, 1),
+        carryingFlag: p.carryingFlagTeam !== null,
+        sx: proj.sx,
+        sy: proj.sy,
+        offscreen: proj.offscreen,
+        edgeAngleRad: proj.edgeAngleRad,
+      });
+
+      if (isEnemy && !proj.offscreen && proj.distM > 8 && proj.distM < 180) {
+        const centerDist = Math.hypot(proj.sx - 0.5, proj.sy - 0.5);
+        if (centerDist < 0.24 && centerDist < bestLeadScore) {
+          bestLeadScore = centerDist;
+          bestLeadTarget = {
+            x: p.pos.x,
+            y: p.pos.y + 1.25,
+            z: p.pos.z,
+            vx: p.vel.x,
+            vy: p.vel.y,
+            vz: p.vel.z,
+            dist: proj.distM,
+          };
+        }
+      }
+    }
+
+    // 2. Practice Drones (Solo Drones mode)
+    for (let i = 0; i < world.drones.length; i++) {
+      const dr = world.drones[i];
+      if (dr.hp <= 0) continue;
+      const proj = projectPoint(dr.pos.x, dr.pos.y + dr.radius + 1.2, dr.pos.z);
+      if (proj.offscreen && proj.distM > 200) continue;
+      out.push({
+        id: `dr-${dr.id}`,
+        kind: 'drone',
+        label: 'DRONE',
+        distM: Math.round(proj.distM),
+        hpRatio: clamp(dr.hp / Math.max(1, dr.maxHp), 0, 1),
+        carryingFlag: false,
+        sx: proj.sx,
+        sy: proj.sy,
+        offscreen: proj.offscreen,
+        edgeAngleRad: proj.edgeAngleRad,
+      });
+      if (!proj.offscreen && proj.distM > 8 && proj.distM < 180) {
+        const centerDist = Math.hypot(proj.sx - 0.5, proj.sy - 0.5);
+        if (centerDist < 0.24 && centerDist < bestLeadScore) {
+          bestLeadScore = centerDist;
+          bestLeadTarget = {
+            x: dr.pos.x,
+            y: dr.pos.y,
+            z: dr.pos.z,
+            vx: dr.vel.x,
+            vy: dr.vel.y,
+            vz: dr.vel.z,
+            dist: proj.distM,
+          };
+        }
+      }
+    }
+
+    // 3. CTF Flag Waypoints (always visible on-screen or clamped to edge!)
+    if (world.config.mode === 'ctf') {
+      for (let t = 0; t < 2; t++) {
+        const f = world.flags[t as TeamId];
+        const proj = projectPoint(f.pos.x, f.pos.y + 7.5, f.pos.z);
+        out.push({
+          id: `flag-${t}`,
+          kind: t === 0 ? 'flag-ds' : 'flag-be',
+          label: t === 0 ? (f.atHome ? 'DEFEND' : 'OUR FLAG') : f.atHome ? 'ENEMY FLAG' : 'BE FLAG',
+          distM: Math.round(proj.distM),
+          hpRatio: 1,
+          carryingFlag: f.carrierId !== null,
+          sx: proj.sx,
+          sy: proj.sy,
+          offscreen: proj.offscreen,
+          edgeAngleRad: proj.edgeAngleRad,
+        });
+      }
+    }
+
+    // 4. Ballistic Lead Pip for closest-to-crosshair enemy (accounts for weapon speed & inheritance!)
+    if (bestLeadTarget && activeWep.projectileSpeed < 240) {
+      const tFlight = clamp(
+        bestLeadTarget.dist / Math.max(30, activeWep.projectileSpeed),
+        0.04,
+        1.8,
+      );
+      const relVx = bestLeadTarget.vx - human.vel.x * activeWep.inheritance;
+      const relVy = bestLeadTarget.vy - human.vel.y * activeWep.inheritance;
+      const relVz = bestLeadTarget.vz - human.vel.z * activeWep.inheritance;
+      const leadX = bestLeadTarget.x + relVx * tFlight;
+      const leadY =
+        bestLeadTarget.y +
+        relVy * tFlight +
+        0.5 * 28.0 * activeWep.gravityScale * tFlight * tFlight;
+      const leadZ = bestLeadTarget.z + relVz * tFlight;
+      const lp = projectPoint(leadX, leadY, leadZ);
+      if (!lp.offscreen) {
+        out.push({
+          id: 'lead-pip',
+          kind: 'lead',
+          label: 'LEAD',
+          distM: Math.round(bestLeadTarget.dist),
+          hpRatio: 1,
+          carryingFlag: false,
+          sx: lp.sx,
+          sy: lp.sy,
+          offscreen: false,
+          edgeAngleRad: 0,
+        });
+      }
+    }
+
+    return out;
   }
 }

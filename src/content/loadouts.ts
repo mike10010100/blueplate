@@ -205,7 +205,7 @@ export const GRENADES: Record<GrenadeId, GrenadeSpec> = {
 export const PACK_LABELS: Record<PackId, { name: string; desc: string }> = {
   downjet: {
     name: 'Downjet Pack',
-    desc: 'Legions-style downward thrusters (R1 / Shift) — slam into bowls for massive ski acceleration!',
+    desc: 'Legions-style downward thrusters (L1 / Shift) — slam into bowls for massive ski acceleration!',
   },
   energy: {
     name: 'Energy Pack',

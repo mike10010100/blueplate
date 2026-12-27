@@ -117,7 +117,7 @@ export class InputManager {
   }
 
   resetAutoSki(): void {
-    this.autoSkiActive = false;
+    this.autoSkiActive = this.usingGamepad && this.bindings.autoSkiOnSpawn;
   }
 
   setSuspendedForRemap(suspended: boolean): void {

@@ -222,6 +222,7 @@ export class VfxEngine {
       }
       if (p.jetting || p.downjetting) {
         const isDj = p.downjetting;
+        const isEnemy = p.team === 1;
         this.spawnParticle({
           x: p.pos.x + (Math.random() - 0.5) * 0.4,
           y: p.pos.y + (isDj ? 2.1 : 0.7),
@@ -230,11 +231,11 @@ export class VfxEngine {
           vy: isDj ? 9.0 : -9.0,
           vz: (Math.random() - 0.5) * 2.5,
           age: 0,
-          maxAge: 0.22,
-          size: 0.52,
-          r: isDj ? 1.0 : 0.35,
-          g: isDj ? 0.68 : 0.92,
-          b: isDj ? 0.18 : 1.0,
+          maxAge: 0.28,
+          size: isEnemy ? 0.68 : 0.52,
+          r: isDj ? 1.0 : isEnemy ? 1.0 : 0.35,
+          g: isDj ? 0.68 : isEnemy ? 0.22 : 0.92,
+          b: isDj ? 0.18 : isEnemy ? 0.28 : 1.0,
         });
       }
     }

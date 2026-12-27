@@ -145,6 +145,10 @@ async function main(): Promise<void> {
       // Press R1 (button 5) to cycle from PLAY & LOADOUT -> CONTROLLER tab via controller only!
       await tapVirtualButton(page, 5);
       await page.waitForSelector('button[data-demo-cue="spinfusor"]', { timeout: 5000 });
+      await page.waitForSelector('.gp-diagram-svg', { timeout: 5000 });
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-controller.png') });
+      }
 
       // Click Aim Assist toggle via button click / controller and VERIFY focus stays locked on it!
       await page.focus('[data-focus-id="toggle-aimAssist"]');
@@ -193,11 +197,19 @@ async function main(): Promise<void> {
       if (stateSpawn.playerCount !== 10) {
         throw new Error(`Expected 10 players in 5v5 CTF, got ${stateSpawn.playerCount}`);
       }
+      // Verify crisp screen-space enemy IFF markers AND top-right radar render live!
+      const enemyMarkerCount = await page.locator('[data-iff-enemy]').count();
+      const radarBox = await page.locator('#bp-radar').boundingBox();
+      if (enemyMarkerCount < 1 || !radarBox || radarBox.width < 100) {
+        throw new Error(
+          `Expected visible enemy IFF markers (>=1) and radar (>=100px), got markers=${enemyMarkerCount} radar=${JSON.stringify(radarBox)}`,
+        );
+      }
       if (shotDir) {
         await page.screenshot({ path: path.join(shotDir, 'playtest-spawn.png') });
       }
 
-      // ==================== SCENE 3: L3 AUTO-SKI + DOWNHILL BOWL + DOWNJET + RIGHT-STICK AIM ====================
+      // ==================== SCENE 3: L3 AUTO-SKI + DOWNHILL BOWL + L1 DOWNJET + RIGHT-STICK AIM ====================
       // Click L3 (button 10) to toggle Auto-Ski ON!
       await tapVirtualButton(page, 10);
       const afterL3 = await page.evaluate(() => window.__BLUEPLATE__?.getState());
@@ -205,11 +217,11 @@ async function main(): Promise<void> {
         throw new Error(`L3 Toggle Auto-Ski did not activate! state=${JSON.stringify(afterL3)}`);
       }
 
-      // Hold Left Stick forward (y=-1.0), R1 Downjet (button 5), and gentle Right Stick look sweep
-      await setVirtualDualSense(page, [0, -1.0, 0.32, -0.14], [5]);
+      // Hold Left Stick forward (y=-1.0), L1 Downjet (button 4), and gentle Right Stick look sweep
+      await setVirtualDualSense(page, [0, -1.0, 0.32, -0.14], [4]);
       await waitFrames(page, 26);
       // Straighten aim & dive into the valley bowl at full Downjet speed!
-      await setVirtualDualSense(page, [0, -1.0, -0.16, -0.04], [5]);
+      await setVirtualDualSense(page, [0, -1.0, -0.16, -0.04], [4]);
       await waitFrames(page, 44);
 
       const stateBowl = await page.evaluate(() => window.__BLUEPLATE__?.getState());
@@ -251,8 +263,8 @@ async function main(): Promise<void> {
       await setVirtualDualSense(page, [0, -0.8, 0, 0], []);
       await waitFrames(page, 2);
       await tapVirtualButton(page, 13);
-      // Hold L2 Jetpack (button 6) + L1 Ski (button 4) so twin cyan jet flames & hover-skis shine!
-      await setVirtualDualSense(page, [0.25, -0.85, 0.25, -0.1], [4, 6]);
+      // Hold L2 Jetpack (button 6) while L3 Auto-Ski stays ON so twin cyan jet flames & hover-skis shine!
+      await setVirtualDualSense(page, [0.25, -0.85, 0.25, -0.1], [6]);
       await waitFrames(page, 16);
 
       const state3p = await page.evaluate(() => window.__BLUEPLATE__?.getState());

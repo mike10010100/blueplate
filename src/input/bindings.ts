@@ -20,27 +20,27 @@ export const GAME_ACTIONS: ReadonlyArray<{
   label: string;
   desc: string;
 }> = [
-  { id: 'ski', label: 'HOLD TO SKI', desc: 'Frictionless bowl gliding (L1 / Space)' },
   {
     id: 'toggleSki',
     label: 'TOGGLE AUTO-SKI',
-    desc: 'Click once to lock hover-skis on/off (L3 / Z)',
+    desc: 'Click Left Stick (like Sprint) to lock skis ON/OFF (L3 / Z)',
   },
-  { id: 'jet', label: 'JETPACK UP', desc: 'Vertical & directional thrust (L2 / RMB)' },
+  { id: 'ski', label: 'HOLD TO SKI (SLIDE)', desc: 'Hold to glide/slide down slopes (○ / Space)' },
+  { id: 'jet', label: 'JETPACK UP', desc: 'Left Trigger flies UP (L2 / RMB)' },
   {
     id: 'downjet',
-    label: 'DOWNJET PACK',
-    desc: 'Legions downward thrusters into bowls (R1 / Shift)',
+    label: 'DOWNJET DIVE',
+    desc: 'Left Bumper slams DOWN into bowls (L1 / Shift)',
   },
-  { id: 'fire', label: 'FIRE WEAPON', desc: 'Spinfusor, Chaingun, Mortar, Sniper (R2 / LMB)' },
-  { id: 'jump', label: 'JUMP / HOP', desc: 'Hop off flat terrain into a bowl (✕ / C)' },
+  { id: 'fire', label: 'FIRE WEAPON', desc: 'Right Trigger shoots (R2 / LMB)' },
   {
     id: 'grenade',
     label: 'NITRON / GRENADE',
-    desc: 'Impact Nitron speed boost & flag knock (○ / G)',
+    desc: 'Right Bumper throws Impact Nitron boost/frag (R1 / G)',
   },
+  { id: 'jump', label: 'JUMP / HOP', desc: 'Universal jump off flat ground (✕ / C)' },
+  { id: 'swapWeapon', label: 'SWAP WEAPON', desc: 'Switch Primary / Secondary (△ / 1-2)' },
   { id: 'pack', label: 'PACK ABILITY', desc: 'Thrust dash or Shield toggle (□ / Q)' },
-  { id: 'swapWeapon', label: 'SWAP WEAPON', desc: 'Toggle Primary / Secondary weapon (△ / 1-2)' },
   { id: 'throwFlag', label: 'PASS / THROW FLAG', desc: 'Midair CTF flag pass (D-Pad ↑ / F)' },
   {
     id: 'camera',
@@ -61,10 +61,10 @@ export type GamepadBinding =
   { kind: 'button'; index: number } | { kind: 'axis'; index: number; dir: 1 | -1 };
 
 export type ButtonPromptStyle = 'auto' | 'playstation' | 'xbox' | 'nintendo' | 'generic';
-export type GamepadPresetId = 'tribes-bumper' | 'triggers-ski' | 'southpaw';
+export type GamepadPresetId = 'fps-native' | 'tribes-bumper' | 'triggers-ski' | 'southpaw';
 
 export interface ControlBindings {
-  version: 2;
+  version: 3;
   keyboard: Record<GameAction, string[]>;
   gamepad: Record<GameAction, GamepadBinding[]>;
   gamepadDeadzone: number; // 0.04..0.32
@@ -73,13 +73,14 @@ export interface ControlBindings {
   invertY: boolean;
   southpawSticks: boolean; // Swap Move <-> Look sticks
   controllerAimAssist: boolean; // Subtle crosshair slowdown near airborne enemies
+  autoSkiOnSpawn: boolean; // Start with Auto-Ski already active when playing on controller
   buttonPromptStyle: ButtonPromptStyle;
   hapticsEnabled: boolean;
   hapticsIntensity: number; // 0..1
   triggerResistanceIntensity: number; // 0..1
 }
 
-const STORAGE_KEY = 'blueplate_controls_v2';
+const STORAGE_KEY = 'blueplate_controls_v3';
 
 export const GAMEPAD_PRESETS: ReadonlyArray<{
   id: GamepadPresetId;
@@ -87,31 +88,36 @@ export const GAMEPAD_PRESETS: ReadonlyArray<{
   summary: string;
 }> = [
   {
+    id: 'fps-native',
+    label: 'FPS STANDARD (DEFAULT)',
+    summary: 'L3 Auto-Ski · ○ Slide-Ski · L2 Jet Up · L1 Downjet · R2 Fire · R1 Nitron · ✕ Jump',
+  },
+  {
     id: 'tribes-bumper',
-    label: 'CONSOLE FLOW (DEFAULT)',
-    summary: 'L1 Hold Ski · L3 Auto-Ski · L2 Jet · R1 Downjet · R2 Fire · ✕ Jump',
+    label: 'BUMPER SKI',
+    summary: 'L1 Hold Ski · L3 Auto-Ski · L2 Jet · R1 Downjet · R2 Fire · ○ Nitron',
   },
   {
     id: 'triggers-ski',
     label: 'TRIGGER SKI',
-    summary: 'L2 Hold Ski · L3 Auto-Ski · L1 Jet · R1 Downjet · R2 Fire · ✕ Jump',
+    summary: 'L2 Hold Ski · L3 Auto-Ski · L1 Jet · R1 Downjet · R2 Fire · ○ Nitron',
   },
   {
     id: 'southpaw',
     label: 'SOUTHPAW STICKS',
-    summary: 'R-Stick Move · L-Stick Aim · L1 Ski · L3 Auto-Ski · L2 Jet · R1 Downjet',
+    summary: 'R-Stick Move · L-Stick Aim · FPS Standard triggers & buttons',
   },
 ];
 
 export function createDefaultBindings(): ControlBindings {
   return {
-    version: 2,
+    version: 3,
     keyboard: {
       ski: ['Space'],
       toggleSki: ['KeyZ'],
       jet: [], // Right Mouse Button handled natively in InputManager
       downjet: ['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight'],
-      jump: ['KeyC'], // Dedicated hop so Space-ski never accidentally hops off downslopes!
+      jump: ['KeyC'],
       fire: [], // Left Mouse Button handled natively in InputManager
       grenade: ['KeyG'],
       pack: ['KeyQ', 'KeyE'],
@@ -123,19 +129,22 @@ export function createDefaultBindings(): ControlBindings {
       vgsShazbot: [],
       vgsWoohoo: [],
     },
+    // FPS-Standard Console Muscle Memory (Titanfall / Apex / Halo / CoD):
+    // Left Hand = Movement & ALL Vertical Thrusters (L3 Auto-Ski, L2 Jet UP, L1 Downjet DOWN)
+    // Right Hand = Combat (R2 Fire, R1 Grenade/Nitron, ✕ Jump, ○ Slide-Ski, △ Swap, □ Pack)
     gamepad: {
-      ski: [{ kind: 'button', index: 4 }], // L1 / LB (keep thumbs on sticks!)
-      toggleSki: [{ kind: 'button', index: 10 }], // L3 / LS click toggles Auto-Ski effortlessly!
-      jet: [{ kind: 'button', index: 6 }], // L2 / LT
-      downjet: [{ kind: 'button', index: 5 }], // R1 / RB
-      jump: [{ kind: 'button', index: 0 }], // Cross / A (dedicated Jump, zero conflict with Ski!)
-      fire: [{ kind: 'button', index: 7 }], // R2 / RT
-      grenade: [{ kind: 'button', index: 1 }], // Circle / B
+      toggleSki: [{ kind: 'button', index: 10 }], // L3 / LS (Sprint-style Auto-Ski!)
+      ski: [{ kind: 'button', index: 1 }], // Circle / B (Apex/Titanfall Slide-to-Ski!)
+      jet: [{ kind: 'button', index: 6 }], // L2 / LT (Big trigger = Fly UP!)
+      downjet: [{ kind: 'button', index: 4 }], // L1 / LB (Right above L2 = Dive DOWN!)
+      fire: [{ kind: 'button', index: 7 }], // R2 / RT (Universal FPS Fire!)
+      grenade: [{ kind: 'button', index: 5 }], // R1 / RB (Universal FPS Grenade / Nitron!)
+      jump: [{ kind: 'button', index: 0 }], // Cross / A (Universal Jump!)
       pack: [
         { kind: 'button', index: 2 }, // Square / X
         { kind: 'button', index: 11 }, // R3
       ],
-      swapWeapon: [{ kind: 'button', index: 3 }], // Triangle / Y
+      swapWeapon: [{ kind: 'button', index: 3 }], // Triangle / Y (Universal Weapon Swap!)
       throwFlag: [{ kind: 'button', index: 12 }], // D-Pad Up
       camera: [{ kind: 'button', index: 13 }], // D-Pad Down
       vgsWoohoo: [{ kind: 'button', index: 14 }], // D-Pad Left
@@ -152,6 +161,7 @@ export function createDefaultBindings(): ControlBindings {
     invertY: false,
     southpawSticks: false,
     controllerAimAssist: true,
+    autoSkiOnSpawn: false,
     buttonPromptStyle: 'auto',
     hapticsEnabled: true,
     hapticsIntensity: 0.9,
@@ -169,10 +179,17 @@ export function applyGamepadPreset(
     gamepad: cloneBindings(base).gamepad,
     southpawSticks: false,
   };
-  if (presetId === 'triggers-ski') {
+  if (presetId === 'tribes-bumper') {
+    next.gamepad.ski = [{ kind: 'button', index: 4 }]; // L1
+    next.gamepad.jet = [{ kind: 'button', index: 6 }]; // L2
+    next.gamepad.downjet = [{ kind: 'button', index: 5 }]; // R1
+    next.gamepad.grenade = [{ kind: 'button', index: 1 }]; // Circle / B
+    next.gamepad.toggleSki = [{ kind: 'button', index: 10 }]; // L3
+  } else if (presetId === 'triggers-ski') {
     next.gamepad.ski = [{ kind: 'button', index: 6 }]; // L2
     next.gamepad.jet = [{ kind: 'button', index: 4 }]; // L1
     next.gamepad.downjet = [{ kind: 'button', index: 5 }]; // R1
+    next.gamepad.grenade = [{ kind: 'button', index: 1 }]; // Circle / B
     next.gamepad.toggleSki = [{ kind: 'button', index: 10 }]; // L3
   } else if (presetId === 'southpaw') {
     next.southpawSticks = true;
@@ -235,6 +252,9 @@ export function loadControlBindings(): ControlBindings {
     if (typeof parsed.southpawSticks === 'boolean') merged.southpawSticks = parsed.southpawSticks;
     if (typeof parsed.controllerAimAssist === 'boolean') {
       merged.controllerAimAssist = parsed.controllerAimAssist;
+    }
+    if (typeof parsed.autoSkiOnSpawn === 'boolean') {
+      merged.autoSkiOnSpawn = parsed.autoSkiOnSpawn;
     }
     if (typeof parsed.hapticsEnabled === 'boolean') merged.hapticsEnabled = parsed.hapticsEnabled;
     if (typeof parsed.hapticsIntensity === 'number' && Number.isFinite(parsed.hapticsIntensity)) {
