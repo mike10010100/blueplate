@@ -293,6 +293,7 @@ function detonateProjectile(
       type: 'hit',
       timeSec: ctx.timeSec,
       actorId: proj.ownerId,
+      targetId: -directDrone.id,
       weaponId: proj.weaponId,
       value: Math.round(proj.directDamage),
       isDirect: true,
@@ -367,7 +368,19 @@ function detonateProjectile(
       const d = dist3(impactPos, dr.pos);
       if (d > proj.splashRadius + dr.radius) continue;
       const falloff = clamp(1 - d / (proj.splashRadius + dr.radius), 0.15, 1.0);
-      dr.hp = Math.max(0, dr.hp - proj.splashDamage * falloff);
+      const dmg = proj.splashDamage * falloff;
+      dr.hp = Math.max(0, dr.hp - dmg);
+      ctx.events.push({
+        type: 'hit',
+        timeSec: ctx.timeSec,
+        actorId: proj.ownerId,
+        targetId: -dr.id,
+        weaponId: proj.weaponId,
+        value: Math.round(dmg),
+        isDirect: false,
+        isMidair: false,
+        pos: { ...dr.pos },
+      });
       if (dr.hp <= 0) dr.respawnTimer = 4.5;
     }
   }

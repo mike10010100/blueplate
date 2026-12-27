@@ -74,9 +74,9 @@ body {
   transform: translate(-50%, -50%);
 }
 
-.crosshair.hit .crosshair-ring {
+.crosshair.splash .crosshair-ring {
   border-color: var(--amber);
-  transform: scale(1.22);
+  transform: scale(1.16);
 }
 
 .crosshair.direct .crosshair-ring {
@@ -84,7 +84,341 @@ body {
   box-shadow:
     0 0 18px var(--cyan),
     0 0 28px #ffffff;
-  transform: scale(1.36);
+  transform: scale(1.26);
+}
+
+.crosshair.kill .crosshair-ring {
+  border-color: #ff365d;
+  box-shadow:
+    0 0 20px rgba(255, 54, 93, 0.95),
+    0 0 32px rgba(255, 255, 255, 0.7);
+  transform: scale(1.34);
+}
+
+/* Iconic Tribes: Ascend 4-tick diagonal X-hitmarker! */
+.crosshair-hitmarker {
+  position: absolute;
+  inset: -12px;
+  opacity: 0;
+  transform: scale(0.75);
+  transition:
+    opacity 70ms ease-out,
+    transform 90ms ease-out;
+}
+
+.crosshair.splash .crosshair-hitmarker,
+.crosshair.direct .crosshair-hitmarker,
+.crosshair.kill .crosshair-hitmarker {
+  opacity: 1;
+  transform: scale(1.04);
+}
+
+.hm-tick {
+  position: absolute;
+  width: 15px;
+  height: 3.5px;
+  border-radius: 2px;
+  background: #ffd147;
+  border: 1px solid rgba(4, 12, 22, 0.9);
+  box-shadow:
+    0 0 8px rgba(0, 0, 0, 0.95),
+    0 0 14px rgba(255, 209, 71, 0.95);
+}
+
+.crosshair.direct .hm-tick {
+  width: 18px;
+  height: 4px;
+  background: #ffffff;
+  border-color: #041828;
+  box-shadow:
+    0 0 8px #000,
+    0 0 18px #38e8ff;
+}
+
+.crosshair.kill .hm-tick {
+  width: 20px;
+  height: 4.5px;
+  background: #ff264c;
+  border-color: #180208;
+  box-shadow:
+    0 0 8px #000,
+    0 0 18px #ff264c;
+}
+
+.hm-tl {
+  top: 10px;
+  left: 5px;
+  transform: rotate(45deg);
+}
+
+.hm-tr {
+  top: 10px;
+  right: 5px;
+  transform: rotate(-45deg);
+}
+
+.hm-bl {
+  bottom: 10px;
+  left: 5px;
+  transform: rotate(-45deg);
+}
+
+.hm-br {
+  bottom: 10px;
+  right: 5px;
+  transform: rotate(45deg);
+}
+
+.crosshair-hit-dmg {
+  position: absolute;
+  left: 44px;
+  top: 2px;
+  font-family: var(--font-mono);
+  font-size: 16px;
+  font-weight: 900;
+  color: #ffd84d;
+  text-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.95),
+    0 0 10px rgba(255, 209, 71, 0.6);
+  opacity: 0;
+  transform: translateY(4px);
+  transition:
+    opacity 90ms ease,
+    transform 90ms ease;
+  white-space: nowrap;
+}
+
+.crosshair-hit-dmg.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.crosshair-hit-dmg.direct {
+  font-size: 20px;
+  color: #fff380;
+  text-shadow:
+    -1.5px -1.5px 0 #04101c,
+    1.5px -1.5px 0 #04101c,
+    -1.5px 1.5px 0 #04101c,
+    1.5px 1.5px 0 #04101c,
+    0 0 16px rgba(56, 232, 255, 0.95);
+}
+
+.crosshair-hit-dmg.kill {
+  font-size: 20px;
+  color: #ff4769;
+  text-shadow:
+    0 2px 5px #000,
+    0 0 16px rgba(255, 54, 93, 0.95);
+}
+
+/* Directional incoming damage arc around crosshair + screen-edge flash */
+.dmg-arc {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  width: 148px;
+  height: 148px;
+  border-radius: 50%;
+  border: 6px solid transparent;
+  border-top-color: #ff264c;
+  filter: drop-shadow(0 0 12px rgba(255, 38, 76, 0.95));
+  opacity: 0;
+  pointer-events: none;
+  z-index: 9;
+}
+
+.dmg-vignette {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(circle at center, transparent 58%, rgba(255, 24, 64, 0.42) 100%);
+  opacity: 0;
+  z-index: 5;
+}
+
+/* Floating World-Space Tribes: Ascend Damage Numbers */
+.dmg-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  z-index: 8;
+}
+
+.dmg-popup {
+  position: absolute;
+  font-family: var(--font-mono);
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  will-change: transform, opacity;
+}
+
+.dmg-popup.splash {
+  font-size: 17px;
+  color: #ffd84d;
+  text-shadow:
+    -1.5px -1.5px 0 #07101c,
+    1.5px -1.5px 0 #07101c,
+    -1.5px 1.5px 0 #07101c,
+    1.5px 1.5px 0 #07101c,
+    0 0 12px rgba(255, 210, 64, 0.75);
+}
+
+.dmg-popup.direct {
+  font-size: 22px;
+  color: #82fbff;
+  text-shadow:
+    -2px -2px 0 #04101c,
+    2px -2px 0 #04101c,
+    -2px 2px 0 #04101c,
+    2px 2px 0 #04101c,
+    0 0 18px rgba(56, 232, 255, 0.95);
+}
+
+.dmg-popup.midair {
+  font-size: 26px;
+  color: #ffffff;
+  text-shadow:
+    -2px -2px 0 #04101c,
+    2px -2px 0 #04101c,
+    -2px 2px 0 #04101c,
+    2px 2px 0 #04101c,
+    0 0 22px #38e8ff,
+    0 0 34px #ffb84d;
+}
+
+/* Tribes: Ascend Center-Top Target Health Card with White Damage-Drain Ghost Bar */
+.target-hp-card {
+  position: fixed;
+  top: 62px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 268px;
+  padding: 7px 12px 6px;
+  border-radius: 10px;
+  background: rgba(8, 16, 28, 0.84);
+  border: 1.5px solid rgba(255, 54, 93, 0.65);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(8px);
+  font-family: var(--font-mono);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+  z-index: 20;
+}
+
+.target-hp-card.show {
+  opacity: 1;
+}
+
+.target-hp-card.dead {
+  border-color: var(--amber);
+  background: rgba(28, 8, 14, 0.88);
+}
+
+.target-hp-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  margin-bottom: 5px;
+}
+
+.target-hp-head strong {
+  color: #fff2f4;
+  letter-spacing: 0.04em;
+}
+
+.target-hp-dist {
+  color: #ff8ea2;
+  font-weight: 800;
+}
+
+.target-hp-card.dead .target-hp-dist {
+  color: var(--amber);
+}
+
+.target-hp-track {
+  position: relative;
+  height: 11px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  overflow: hidden;
+}
+
+.target-hp-ghost {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: #ffffff;
+  opacity: 0.88;
+}
+
+.target-hp-fill {
+  position: relative;
+  height: 100%;
+  background: linear-gradient(90deg, #ff264c, #ff6b52);
+  box-shadow: 0 0 10px rgba(255, 54, 93, 0.6);
+  transition: width 60ms linear;
+}
+
+.target-hp-fill.mid {
+  background: linear-gradient(90deg, #ff8829, #ffc444);
+}
+
+.target-hp-fill.low {
+  background: linear-gradient(90deg, #e61239, #ff385c);
+}
+
+.target-hp-num {
+  margin-top: 3px;
+  font-size: 10px;
+  font-weight: 800;
+  color: #ffdce3;
+  text-align: right;
+  letter-spacing: 0.06em;
+}
+
+/* Tribes: Ascend Center-Bottom Kill Confirmation Banner */
+.kill-confirm-banner {
+  position: fixed;
+  top: 63%;
+  left: 50%;
+  transform: translateX(-50%) scale(0.92);
+  text-align: center;
+  font-family: var(--font-mono);
+  padding: 6px 16px;
+  border-radius: 8px;
+  background: rgba(16, 6, 12, 0.86);
+  border: 1.5px solid rgba(255, 54, 93, 0.8);
+  box-shadow: 0 0 24px rgba(255, 38, 76, 0.45);
+  opacity: 0;
+  transition:
+    opacity 120ms ease,
+    transform 120ms ease;
+  z-index: 12;
+}
+
+.kill-confirm-banner.show {
+  opacity: 1;
+  transform: translateX(-50%) scale(1);
+}
+
+.kc-main {
+  font-size: 15px;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  color: #ffffff;
+}
+
+.kc-sub {
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--amber);
+  letter-spacing: 0.14em;
+  margin-top: 2px;
 }
 
 .crosshair-reload {
@@ -445,17 +779,26 @@ body {
 }
 
 .iff-hp-track {
-  width: 44px;
-  height: 4px;
+  width: 54px;
+  height: 5px;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.82);
-  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: rgba(0, 0, 0, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.45);
   overflow: hidden;
 }
 
 .iff-hp-fill {
   height: 100%;
-  background: linear-gradient(90deg, #ff264c, #ff708c);
+  background: linear-gradient(90deg, #ff264c, #ff6d85);
+}
+
+.iff-hp-fill.mid {
+  background: linear-gradient(90deg, #ff8a2b, #ffd24d);
+}
+
+.iff-hp-fill.low {
+  background: linear-gradient(90deg, #ff0f3b, #ff5272);
+  box-shadow: 0 0 8px #ff0f3b;
 }
 
 .iff-carrier-badge {

@@ -20,9 +20,12 @@ import {
 
 export interface TacticalScreenMarker {
   id: string;
+  entityId?: number; // Player ID (>0) or negative Drone ID (<0)
   kind: 'enemy' | 'ally' | 'drone' | 'flag-ds' | 'flag-be' | 'lead';
   label: string;
   distM: number;
+  hp: number;
+  maxHp: number;
   hpRatio: number;
   carryingFlag: boolean;
   /** Screen coordinates in [0..1] viewport space (clamped to border when offscreen) */
@@ -666,6 +669,33 @@ export class BlueplateRenderer {
   }
 
   /**
+   * Project an arbitrary 3D world point (e.g. floating Tribes: Ascend damage number) to screen [0..1].
+   */
+  projectWorldPoint(
+    wx: number,
+    wy: number,
+    wz: number,
+  ): { sx: number; sy: number; visible: boolean } {
+    this.camera.updateMatrixWorld();
+    this.camera.getWorldDirection(this.tmpCamFwd);
+    this.tmpToTarget.set(
+      wx - this.camera.position.x,
+      wy - this.camera.position.y,
+      wz - this.camera.position.z,
+    );
+    if (this.tmpToTarget.dot(this.tmpCamFwd) <= 0.2) {
+      return { sx: 0.5, sy: 0.5, visible: false };
+    }
+    this.tmpProj.set(wx, wy, wz).project(this.camera);
+    const visible = Math.abs(this.tmpProj.x) <= 1.05 && Math.abs(this.tmpProj.y) <= 1.05;
+    return {
+      sx: (this.tmpProj.x + 1) * 0.5,
+      sy: (1 - this.tmpProj.y) * 0.5,
+      visible,
+    };
+  }
+
+  /**
    * Project all live enemies, teammates, practice drones, CTF flags, and an optional
    * Spinfusor/projectile ballistic lead pip into crisp 2D screen-space HUD coordinates!
    */
@@ -701,24 +731,26 @@ export class BlueplateRenderer {
       let cx = nx;
       let cy = ny;
       if (offscreen) {
-        const mag = Math.max(0.001, Math.hypot(nx, ny));
         const marginX = 0.88;
-        const marginY = 0.72; // Keeps clamped offscreen pointers clear of top scoreboard & bottom HUD!
-        const scale = Math.min(
-          marginX / Math.max(0.001, Math.abs(nx)),
-          marginY / Math.max(0.001, Math.abs(ny)),
-        );
-        if (inFront && scale < 1) {
-          cx = nx * scale;
-          cy = ny * scale;
+        const marginY = 0.72;
+        if (!inFront) {
+          // Point is BEHIND camera -> clamp cleanly to bottom / side edges (never the top scoreboard/accolade area!)
+          const sideX =
+            Math.abs(nx) < 0.08 ? 0 : Math.sign(nx) * Math.min(marginX, Math.abs(nx) * 1.4);
+          cx = sideX;
+          cy = -marginY;
         } else {
-          cx = (nx / mag) * marginX;
-          cy = (ny / mag) * marginY;
+          const scale = Math.min(
+            marginX / Math.max(0.001, Math.abs(nx)),
+            marginY / Math.max(0.001, Math.abs(ny)),
+          );
+          cx = nx * Math.min(1, scale);
+          cy = ny * Math.min(1, scale);
         }
       }
 
       const sx = clamp((cx + 1) * 0.5, 0.06, 0.92);
-      const sy = clamp((1 - cy) * 0.5, 0.14, 0.82);
+      const sy = clamp((1 - cy) * 0.5, 0.14, 0.8);
       const edgeAngleRad = Math.atan2(-cy, cx);
       return { sx, sy, offscreen, edgeAngleRad, distM };
     };
@@ -750,9 +782,12 @@ export class BlueplateRenderer {
 
       out.push({
         id: `p-${p.id}`,
+        entityId: p.id,
         kind: isEnemy ? 'enemy' : 'ally',
         label: p.carryingFlagTeam !== null ? `FLAG · ${p.handle}` : p.handle,
         distM: Math.round(proj.distM),
+        hp: Math.ceil(p.hp),
+        maxHp: p.maxHp,
         hpRatio: clamp(p.hp / Math.max(1, p.maxHp), 0, 1),
         carryingFlag: p.carryingFlagTeam !== null,
         sx: proj.sx,
@@ -786,9 +821,12 @@ export class BlueplateRenderer {
       if (proj.offscreen && proj.distM > 200) continue;
       out.push({
         id: `dr-${dr.id}`,
+        entityId: -dr.id,
         kind: 'drone',
         label: 'DRONE',
         distM: Math.round(proj.distM),
+        hp: Math.ceil(dr.hp),
+        maxHp: dr.maxHp,
         hpRatio: clamp(dr.hp / Math.max(1, dr.maxHp), 0, 1),
         carryingFlag: false,
         sx: proj.sx,
@@ -823,6 +861,8 @@ export class BlueplateRenderer {
           kind: t === 0 ? 'flag-ds' : 'flag-be',
           label: t === 0 ? (f.atHome ? 'DEFEND' : 'OUR FLAG') : f.atHome ? 'ENEMY FLAG' : 'BE FLAG',
           distM: Math.round(proj.distM),
+          hp: 1,
+          maxHp: 1,
           hpRatio: 1,
           carryingFlag: f.carrierId !== null,
           sx: proj.sx,
@@ -856,6 +896,8 @@ export class BlueplateRenderer {
           kind: 'lead',
           label: 'LEAD',
           distM: Math.round(bestLeadTarget.dist),
+          hp: 1,
+          maxHp: 1,
           hpRatio: 1,
           carryingFlag: false,
           sx: lp.sx,

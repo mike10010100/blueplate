@@ -245,11 +245,24 @@ async function main(): Promise<void> {
         await page.screenshot({ path: path.join(shotDir, 'playtest-bowl-speed.png') });
       }
 
-      // ==================== SCENE 4: SPINFUSOR FIRE + PLASMA TRAIL + QUICK VGS SHAZBOT! ====================
-      // Trigger Quick VGS "Shazbot!" on D-Pad Right (button 15) + Fire Spinfusor on R2 (button 7)
-      await setVirtualDualSense(page, [0, -0.9, 0, -0.12], [7, 15]);
-      await waitFrames(page, 5);
+      // ==================== SCENE 4: LIVE DIRECT SPINFUSOR HIT + FLOATING DAMAGE + TARGET HP CARD ====================
+      // Stage an airborne enemy bot 26m directly ahead, fire Spinfusor (R2) + Quick VGS Shazbot! (D-Pad Right)
+      await page.evaluate(() => window.__BLUEPLATE__?.stageCombatTargetInFront?.());
+      await setVirtualDualSense(page, [0, 0, 0, 0], [7, 15]);
+      // Wait for the EXACT frame the real Spinfusor disc strikes the enemy and shows hit feedback!
+      await page.waitForSelector('#bp-hit-dmg.show', { timeout: 6000 });
       const stateCombat = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+
+      // Verify Tribes: Ascend hit feedback actually fired: floating damage number + target HP card + crosshair hit dmg!
+      const dmgPopCount = await page.locator('[data-dmg-popup]').count();
+      const targetCardVisible = await page.locator('#bp-target-card.show').count();
+      const hitDmgText = await page.locator('#bp-hit-dmg').innerText();
+      if (dmgPopCount < 1 || targetCardVisible < 1 || !hitDmgText.includes('+')) {
+        throw new Error(
+          `Expected Tribes: Ascend hit feedback on direct Spinfusor impact! popups=${dmgPopCount}, targetCard=${targetCardVisible}, hitDmg="${hitDmgText}"`,
+        );
+      }
+
       if (shotDir) {
         await page.screenshot({ path: path.join(shotDir, 'playtest-combat.png') });
       }

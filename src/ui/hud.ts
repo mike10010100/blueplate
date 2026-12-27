@@ -59,6 +59,25 @@ interface KillLine {
   expiresAt: number;
 }
 
+interface FloatingDamagePopup {
+  id: number;
+  wx: number;
+  wy: number;
+  wz: number;
+  amount: number;
+  isDirect: boolean;
+  isMidair: boolean;
+  bornAt: number;
+  jitterX: number;
+  el: HTMLElement;
+}
+
+export type WorldPointProjector = (
+  x: number,
+  y: number,
+  z: number,
+) => { sx: number; sy: number; visible: boolean };
+
 function escapeHtml(s: string): string {
   return s
     .replace(/&/g, '&amp;')
@@ -94,16 +113,51 @@ export class HudController {
   private accoladeText = '';
   private accoladeSub = '';
   private accoladeUntil = 0;
+
+  // Tribes: Ascend Combat Hit Feedback state
   private hitFlashUntil = 0;
-  private hitFlashDirect = false;
+  private hitFlashKind: 'none' | 'splash' | 'direct' | 'kill' = 'none';
+  private hitBurstDmg = 0;
+  private hitBurstDirect = false;
+  private hitBurstUntil = 0;
+  private killConfirmText = '';
+  private killConfirmSub = '';
+  private killConfirmUntil = 0;
+  private recentlyDamagedEntities = new Map<number, number>(); // entityId -> expiresAtMs
+  private lockedTargetId: number | null = null; // Player ID (>0) or Drone ID (<0)
+  private lockedTargetName = '';
+  private lockedTargetClass = '';
+  private lockedTargetHp = 0;
+  private lockedTargetMaxHp = 100;
+  private lockedTargetGhostPct = 100;
+  private lockedTargetDist = 0;
+  private lockedTargetUntil = 0;
+  private lockedTargetDead = false;
+  private dmgPopups: FloatingDamagePopup[] = [];
+  private nextPopupId = 1;
+  private incomingDmgUntil = 0;
+  private incomingDmgBearingDeg = 0;
   private lastHintModeKey = '';
 
   // Cached HUD DOM nodes
   private elTacticalLayer!: HTMLElement;
+  private elDmgLayer!: HTMLElement;
   private tacticalNodes = new Map<string, HTMLElement>();
   private elRadarCanvas!: HTMLCanvasElement;
   private radarCtx: CanvasRenderingContext2D | null = null;
   private elCrosshair!: HTMLElement;
+  private elHitDmg!: HTMLElement;
+  private elDmgArc!: HTMLElement;
+  private elDmgVignette!: HTMLElement;
+  private elTargetCard!: HTMLElement;
+  private elTargetName!: HTMLElement;
+  private elTargetDist!: HTMLElement;
+  private elTargetHpNum!: HTMLElement;
+  private elTargetHpFill!: HTMLElement;
+  private elTargetHpGhost!: HTMLElement;
+  private elKillConfirm!: HTMLElement;
+  private elKillConfirmMain!: HTMLElement;
+  private elKillConfirmSub!: HTMLElement;
   private elReloadWrap!: HTMLElement;
   private elReloadFill!: HTMLElement;
   private elScoreDs!: HTMLElement;
@@ -198,17 +252,95 @@ export class HudController {
   }
 
   ingestEvents(events: readonly SimEvent[], world: GameWorld): void {
-    const humanId = world.getHuman().id;
+    const human = world.getHuman();
+    const humanId = human.id;
     const now = performance.now();
 
     for (const ev of events) {
-      if (ev.type === 'hit' && ev.actorId === humanId && ev.targetId !== hIdSafe(world)) {
-        this.hitFlashUntil = now + (ev.isDirect ? 220 : 120);
-        this.hitFlashDirect = Boolean(ev.isDirect);
+      if (ev.type === 'hit' && ev.actorId === humanId && ev.targetId !== humanId) {
+        const dmg = ev.value ?? 0;
+        const isDirect = Boolean(ev.isDirect);
+        const isMidair = Boolean(ev.isMidair);
+
+        // Escalate X-hitmarker (don't downgrade an active kill flash!)
+        if (now >= this.hitFlashUntil || this.hitFlashKind !== 'kill') {
+          this.hitFlashKind = isDirect ? 'direct' : 'splash';
+          this.hitFlashUntil = now + (isDirect ? 460 : 300);
+        }
+
+        // Accumulate rapid burst damage next to crosshair (e.g. Chaingun spray or splash+direct!)
+        if (now < this.hitBurstUntil && this.lockedTargetId === (ev.targetId ?? null)) {
+          this.hitBurstDmg += dmg;
+          this.hitBurstDirect = this.hitBurstDirect || isDirect;
+        } else {
+          this.hitBurstDmg = dmg;
+          this.hitBurstDirect = isDirect;
+        }
+        this.hitBurstUntil = now + 1150;
+
+        // Floating world-space Tribes: Ascend damage popup!
+        if (ev.pos && dmg > 0) {
+          this.spawnDamagePopup(ev.pos.x, ev.pos.y + 2.2, ev.pos.z, dmg, isDirect, isMidair, now);
+        }
+
+        // Lock Tribes: Ascend Target Health Card onto the enemy / drone we just damaged!
+        if (ev.targetId !== undefined) {
+          const tid = ev.targetId;
+          this.recentlyDamagedEntities.set(tid, now + 5000);
+          const prevTargetId = this.lockedTargetId;
+          const prevHpPct =
+            this.lockedTargetMaxHp > 0 ? (this.lockedTargetHp / this.lockedTargetMaxHp) * 100 : 100;
+
+          if (tid > 0) {
+            const target = world.players.find((pl) => pl.id === tid);
+            if (target) {
+              const beforeHitPct = Math.min(
+                100,
+                ((target.hp + dmg) / Math.max(1, target.maxHp)) * 100,
+              );
+              this.lockedTargetId = target.id;
+              this.lockedTargetName = target.handle;
+              this.lockedTargetClass = ARMOR_CLASSES[target.armorClass].name.toUpperCase();
+              this.lockedTargetHp = Math.ceil(target.hp);
+              this.lockedTargetMaxHp = target.maxHp;
+              this.lockedTargetGhostPct =
+                prevTargetId === target.id ? Math.max(prevHpPct, beforeHitPct) : beforeHitPct;
+              this.lockedTargetDead = !target.alive || target.hp <= 0;
+              this.lockedTargetUntil = now + (this.lockedTargetDead ? 2000 : 4500);
+            }
+          } else if (tid < 0) {
+            const dr = world.drones.find((d) => d.id === -tid);
+            if (dr) {
+              const beforeHitPct = Math.min(100, ((dr.hp + dmg) / Math.max(1, dr.maxHp)) * 100);
+              this.lockedTargetId = -dr.id;
+              this.lockedTargetName = 'PRACTICE DRONE';
+              this.lockedTargetClass = 'TARGET';
+              this.lockedTargetHp = Math.ceil(dr.hp);
+              this.lockedTargetMaxHp = dr.maxHp;
+              this.lockedTargetGhostPct =
+                prevTargetId === -dr.id ? Math.max(prevHpPct, beforeHitPct) : beforeHitPct;
+              this.lockedTargetDead = dr.hp <= 0;
+              this.lockedTargetUntil = now + (this.lockedTargetDead ? 2000 : 4500);
+            }
+          }
+        }
+      } else if (ev.type === 'hit' && ev.targetId === humanId && ev.actorId !== humanId) {
+        // Incoming enemy hit -> compute relative directional bearing arc around crosshair!
+        const attacker = world.players.find((pl) => pl.id === ev.actorId);
+        if (attacker) {
+          const dx = attacker.pos.x - human.pos.x;
+          const dz = attacker.pos.z - human.pos.z;
+          const sinY = Math.sin(human.yaw);
+          const cosY = Math.cos(human.yaw);
+          const localFwd = dx * -sinY + dz * -cosY;
+          const localRight = dx * cosY + dz * -sinY;
+          this.incomingDmgBearingDeg = (Math.atan2(localRight, localFwd) * 180) / Math.PI;
+        }
+        this.incomingDmgUntil = now + 700;
       } else if (ev.type === 'accolade' && ev.actorId === humanId && ev.label) {
         this.accoladeText = ev.label;
         this.accoladeSub = ev.value ? `MIDAIR DIRECT · ${ev.value}M ALTITUDE` : 'MIDAIR DIRECT HIT';
-        this.accoladeUntil = now + 2200;
+        this.accoladeUntil = now + 2400;
       } else if (ev.type === 'flag_cap' && ev.label) {
         const actor = world.players.find((p) => p.id === ev.actorId);
         this.accoladeText = ev.label;
@@ -228,7 +360,56 @@ export class HudController {
           expiresAt: now + 7500,
         });
         if (this.killLines.length > 5) this.killLines.shift();
+
+        if (ev.actorId === humanId && ev.targetId !== humanId) {
+          this.hitFlashKind = 'kill';
+          this.hitFlashUntil = now + 520;
+          this.killConfirmText = `ELIMINATED ${vName}`;
+          this.killConfirmSub = `${wep}${ev.isMidair ? ' · ★ MIDAIR' : ''} · +100`;
+          this.killConfirmUntil = now + 2400;
+          if (this.lockedTargetId === ev.targetId) {
+            this.lockedTargetHp = 0;
+            this.lockedTargetDead = true;
+            this.lockedTargetUntil = now + 2000;
+          }
+        }
       }
+    }
+  }
+
+  private spawnDamagePopup(
+    wx: number,
+    wy: number,
+    wz: number,
+    amount: number,
+    isDirect: boolean,
+    isMidair: boolean,
+    now: number,
+  ): void {
+    const el = document.createElement('div');
+    el.className = isMidair
+      ? 'dmg-popup midair'
+      : isDirect
+        ? 'dmg-popup direct'
+        : 'dmg-popup splash';
+    el.setAttribute('data-dmg-popup', String(amount));
+    el.textContent = isMidair ? `${amount} ★` : isDirect ? `${amount}!` : `${amount}`;
+    this.elDmgLayer.appendChild(el);
+    this.dmgPopups.push({
+      id: this.nextPopupId++,
+      wx,
+      wy,
+      wz,
+      amount,
+      isDirect,
+      isMidair,
+      bornAt: now,
+      jitterX: (Math.random() - 0.5) * 26,
+      el,
+    });
+    while (this.dmgPopups.length > 18) {
+      const old = this.dmgPopups.shift();
+      old?.el.remove();
     }
   }
 
@@ -240,13 +421,21 @@ export class HudController {
     promptFamily: ResolvedPromptFamily,
     autoSkiActive = false,
     tacticalMarkers: readonly TacticalScreenMarker[] = [],
+    projectWorld?: WorldPointProjector,
   ): void {
     const p = world.getHuman();
     const speedKmh = Math.round(len3(p.vel.x, p.vel.y, p.vel.z) * MS_TO_KMH);
     const now = performance.now();
 
-    // Update crisp screen-space IFF enemy/flag/lead markers & circular tactical radar
-    this.updateTacticalMarkers(tacticalMarkers);
+    // Prune expired recently-damaged trackers
+    for (const [id, exp] of this.recentlyDamagedEntities) {
+      if (exp <= now) this.recentlyDamagedEntities.delete(id);
+    }
+
+    // Update crisp screen-space IFF markers, floating damage numbers, target HP card & radar
+    this.updateTacticalMarkers(tacticalMarkers, now);
+    this.updateFloatingDamagePopups(projectWorld, now);
+    this.updateTargetHealthCard(world, tacticalMarkers, now);
     this.drawTacticalRadar(world, now);
 
     // Crisp single-row core flight bar (dynamically adapts to PlayStation / Xbox / Switch / KB+Mouse)
@@ -277,13 +466,39 @@ export class HudController {
       }
     }
 
-    // Crosshair hit flash + crisp Spinfusor/weapon reload progress indicator
+    // Tribes: Ascend 4-tick X-hitmarker flash + crosshair burst damage number + directional incoming arc!
     const flashing = now < this.hitFlashUntil;
-    this.elCrosshair.className = flashing
-      ? this.hitFlashDirect
-        ? 'crosshair direct'
-        : 'crosshair hit'
-      : 'crosshair';
+    this.elCrosshair.className = flashing ? `crosshair ${this.hitFlashKind}` : 'crosshair';
+
+    if (now < this.hitBurstUntil && this.hitBurstDmg > 0) {
+      this.elHitDmg.textContent = `+${this.hitBurstDmg}`;
+      this.elHitDmg.className =
+        this.hitFlashKind === 'kill'
+          ? 'crosshair-hit-dmg show kill'
+          : this.hitBurstDirect
+            ? 'crosshair-hit-dmg show direct'
+            : 'crosshair-hit-dmg show';
+    } else {
+      this.elHitDmg.className = 'crosshair-hit-dmg';
+    }
+
+    if (now < this.incomingDmgUntil) {
+      const alpha = Math.max(0, Math.min(1, (this.incomingDmgUntil - now) / 700));
+      this.elDmgArc.style.opacity = alpha.toFixed(2);
+      this.elDmgArc.style.transform = `translate(-50%, -50%) rotate(${this.incomingDmgBearingDeg.toFixed(1)}deg)`;
+      this.elDmgVignette.style.opacity = (alpha * 0.72).toFixed(2);
+    } else {
+      this.elDmgArc.style.opacity = '0';
+      this.elDmgVignette.style.opacity = '0';
+    }
+
+    if (now < this.killConfirmUntil) {
+      this.elKillConfirmMain.textContent = this.killConfirmText;
+      this.elKillConfirmSub.textContent = this.killConfirmSub;
+      this.elKillConfirm.className = 'kill-confirm-banner show';
+    } else {
+      this.elKillConfirm.className = 'kill-confirm-banner';
+    }
 
     const activeSpec = WEAPONS[p.weapons[p.activeSlot]];
     if (p.fireCooldown > 0.02 && activeSpec.fireIntervalSec >= 0.45) {
@@ -406,7 +621,129 @@ export class HudController {
       !this.dialog.open && !pointerLocked && !usingGamepad ? 'block' : 'none';
   }
 
-  private updateTacticalMarkers(markers: readonly TacticalScreenMarker[]): void {
+  private updateFloatingDamagePopups(
+    projectWorld: WorldPointProjector | undefined,
+    now: number,
+  ): void {
+    const durationMs = 1350;
+    for (let i = this.dmgPopups.length - 1; i >= 0; i--) {
+      const pop = this.dmgPopups[i];
+      const age = now - pop.bornAt;
+      if (age >= durationMs) {
+        pop.el.remove();
+        this.dmgPopups.splice(i, 1);
+        continue;
+      }
+      const t = age / durationMs;
+      if (!projectWorld) {
+        pop.el.style.opacity = '0';
+        continue;
+      }
+      const pt = projectWorld(pop.wx, pop.wy + t * 2.4, pop.wz);
+      if (!pt.visible) {
+        pop.el.style.opacity = '0';
+        continue;
+      }
+      const scale = age < 110 ? 1.32 - (age / 110) * 0.32 : 1.0;
+      const opacity = t < 0.65 ? 1 : 1 - (t - 0.65) / 0.35;
+      pop.el.style.left = `calc(${(pt.sx * 100).toFixed(2)}% + ${pop.jitterX.toFixed(0)}px)`;
+      pop.el.style.top = `calc(${(pt.sy * 100).toFixed(2)}% - ${(t * 42).toFixed(0)}px)`;
+      pop.el.style.transform = `translate(-50%, -100%) scale(${scale.toFixed(2)})`;
+      pop.el.style.opacity = opacity.toFixed(2);
+    }
+  }
+
+  private updateTargetHealthCard(
+    world: GameWorld,
+    markers: readonly TacticalScreenMarker[],
+    now: number,
+  ): void {
+    const human = world.getHuman();
+    // 1. If we recently hit a target, keep updating its live HP & distance
+    let active = this.lockedTargetId !== null && now < this.lockedTargetUntil;
+    if (active && this.lockedTargetId !== null) {
+      if (this.lockedTargetId > 0) {
+        const pl = world.players.find((x) => x.id === this.lockedTargetId);
+        if (pl) {
+          this.lockedTargetHp = Math.ceil(Math.max(0, pl.hp));
+          this.lockedTargetMaxHp = pl.maxHp;
+          this.lockedTargetDead = !pl.alive || pl.hp <= 0;
+          this.lockedTargetDist = Math.round(
+            len3(pl.pos.x - human.pos.x, pl.pos.y - human.pos.y, pl.pos.z - human.pos.z),
+          );
+        }
+      } else {
+        const dr = world.drones.find((d) => d.id === -(this.lockedTargetId as number));
+        if (dr) {
+          this.lockedTargetHp = Math.ceil(Math.max(0, dr.hp));
+          this.lockedTargetMaxHp = dr.maxHp;
+          this.lockedTargetDead = dr.hp <= 0;
+          this.lockedTargetDist = Math.round(
+            len3(dr.pos.x - human.pos.x, dr.pos.y - human.pos.y, dr.pos.z - human.pos.z),
+          );
+        }
+      }
+    }
+
+    // 2. Otherwise lock softly onto any alive enemy/drone right near your crosshair!
+    if (!active) {
+      let best: TacticalScreenMarker | null = null;
+      let bestDist = 0.14;
+      for (let i = 0; i < markers.length; i++) {
+        const m = markers[i];
+        if ((m.kind !== 'enemy' && m.kind !== 'drone') || m.offscreen || m.distM > 260) continue;
+        const d = Math.hypot(m.sx - 0.5, m.sy - 0.5);
+        if (d < bestDist) {
+          bestDist = d;
+          best = m;
+        }
+      }
+      if (best && best.entityId !== undefined) {
+        const pl =
+          best.entityId > 0 ? world.players.find((x) => x.id === best.entityId) : undefined;
+        this.lockedTargetId = best.entityId;
+        this.lockedTargetName = best.label;
+        this.lockedTargetClass = pl ? ARMOR_CLASSES[pl.armorClass].name.toUpperCase() : 'TARGET';
+        this.lockedTargetHp = best.hp;
+        this.lockedTargetMaxHp = best.maxHp;
+        this.lockedTargetGhostPct = best.hpRatio * 100;
+        this.lockedTargetDist = best.distM;
+        this.lockedTargetDead = false;
+        active = true;
+      }
+    }
+
+    if (!active) {
+      this.elTargetCard.className = 'target-hp-card';
+      return;
+    }
+
+    const hpPct = Math.max(
+      0,
+      Math.min(100, (this.lockedTargetHp / Math.max(1, this.lockedTargetMaxHp)) * 100),
+    );
+    // Smoothly drain the white ghost bar down to actual HP so chunks of damage visually pop!
+    if (this.lockedTargetGhostPct > hpPct) {
+      this.lockedTargetGhostPct = Math.max(hpPct, this.lockedTargetGhostPct - 1.35);
+    } else {
+      this.lockedTargetGhostPct = hpPct;
+    }
+
+    this.elTargetCard.className = this.lockedTargetDead
+      ? 'target-hp-card show dead'
+      : 'target-hp-card show';
+    this.elTargetName.textContent = `${this.lockedTargetName} · ${this.lockedTargetClass}`;
+    this.elTargetDist.textContent = this.lockedTargetDead
+      ? 'ELIMINATED'
+      : `${this.lockedTargetDist}M`;
+    this.elTargetHpNum.textContent = `${this.lockedTargetHp} / ${this.lockedTargetMaxHp} HP`;
+    this.elTargetHpFill.style.width = `${hpPct.toFixed(1)}%`;
+    this.elTargetHpFill.className =
+      hpPct <= 30 ? 'target-hp-fill low' : hpPct <= 60 ? 'target-hp-fill mid' : 'target-hp-fill';
+    this.elTargetHpGhost.style.width = `${this.lockedTargetGhostPct.toFixed(1)}%`;
+  }
+
+  private updateTacticalMarkers(markers: readonly TacticalScreenMarker[], now: number): void {
     const seen = new Set<string>();
     for (let i = 0; i < markers.length; i++) {
       const m = markers[i];
@@ -442,28 +779,30 @@ export class HudController {
           : '';
         el.innerHTML = `${arrow}<div class="iff-flag-tag">${escapeHtml(m.label)} · ${m.distM}m</div>`;
       } else {
-        // Enemy or Practice Drone — progressive LOD so distant enemies never stack into text soup!
-        // > 260m: crisp glowing red diamond only; 140..260m: diamond + HP + distance; <= 140m (or flag carrier): full nameplate!
+        // Enemy or Practice Drone — progressive LOD + ALWAYS reveal HP bar on recently-hit targets!
         const hpW = Math.round(m.hpRatio * 100);
+        const hpCls = hpW <= 30 ? ' low' : hpW <= 60 ? ' mid' : '';
+        const recentlyHit =
+          m.entityId !== undefined && (this.recentlyDamagedEntities.get(m.entityId) ?? 0) > now;
         if (m.offscreen) {
           const deg = ((m.edgeAngleRad * 180) / Math.PI + 90).toFixed(1);
           el.innerHTML = `
             <div class="iff-edge-arrow enemy" style="transform:rotate(${deg}deg)">▲</div>
             <div class="iff-dist enemy">${m.carryingFlag ? 'FLAG ' : ''}${m.distM}m</div>
           `;
-        } else if (m.distM > 260 && !m.carryingFlag) {
+        } else if (m.distM > 260 && !m.carryingFlag && !recentlyHit) {
           el.innerHTML = '<div class="iff-diamond far"></div>';
-        } else if (m.distM > 140 && !m.carryingFlag) {
+        } else if (m.distM > 140 && !m.carryingFlag && !recentlyHit) {
           el.innerHTML = `
             <div class="iff-dist enemy">${m.distM}m</div>
-            <div class="iff-hp-track"><div class="iff-hp-fill" style="width:${hpW}%"></div></div>
+            <div class="iff-hp-track"><div class="iff-hp-fill${hpCls}" style="width:${hpW}%"></div></div>
             <div class="iff-diamond"></div>
           `;
         } else {
           el.innerHTML = `
             ${m.carryingFlag ? '<div class="iff-carrier-badge">FLAG CARRIER</div>' : ''}
-            <div class="iff-name">${escapeHtml(m.label)} <span>${m.distM}m</span></div>
-            <div class="iff-hp-track"><div class="iff-hp-fill" style="width:${hpW}%"></div></div>
+            <div class="iff-name">${escapeHtml(m.label)} <span>${m.hp}HP · ${m.distM}m</span></div>
+            <div class="iff-hp-track"><div class="iff-hp-fill${hpCls}" style="width:${hpW}%"></div></div>
             <div class="iff-diamond"></div>
           `;
         }
@@ -623,11 +962,22 @@ export class HudController {
 
   private mountHud(): void {
     this.hudRoot.innerHTML = `
+      <div class="dmg-vignette" id="bp-dmg-vignette"></div>
       <div class="tactical-layer" id="bp-tactical-layer"></div>
+      <div class="dmg-layer" id="bp-dmg-layer"></div>
+
+      <div class="dmg-arc" id="bp-dmg-arc"></div>
 
       <div class="crosshair" id="bp-crosshair">
         <div class="crosshair-ring"></div>
         <div class="crosshair-dot"></div>
+        <div class="crosshair-hitmarker">
+          <span class="hm-tick hm-tl"></span>
+          <span class="hm-tick hm-tr"></span>
+          <span class="hm-tick hm-bl"></span>
+          <span class="hm-tick hm-br"></span>
+        </div>
+        <div class="crosshair-hit-dmg" id="bp-hit-dmg"></div>
         <div class="crosshair-reload" id="bp-reload-wrap"><div class="crosshair-reload-fill" id="bp-reload-fill"></div></div>
       </div>
 
@@ -635,6 +985,18 @@ export class HudController {
         <div class="score-team ds"><span>DS</span><span class="score-num" id="bp-score-ds">0</span><span class="flag-pill" id="bp-flag-ds">HOME</span></div>
         <div class="hud-mode-badge" id="bp-mode-badge">KATABATIC SPIRE · CTF</div>
         <div class="score-team be"><span class="flag-pill" id="bp-flag-be">HOME</span><span class="score-num" id="bp-score-be">0</span><span>BE</span></div>
+      </div>
+
+      <div class="target-hp-card" id="bp-target-card">
+        <div class="target-hp-head">
+          <strong id="bp-target-name">TARGET</strong>
+          <span class="target-hp-dist" id="bp-target-dist">0M</span>
+        </div>
+        <div class="target-hp-track">
+          <div class="target-hp-ghost" id="bp-target-ghost" style="width:100%"></div>
+          <div class="target-hp-fill" id="bp-target-fill" style="width:100%"></div>
+        </div>
+        <div class="target-hp-num" id="bp-target-hp-num">900 / 900 HP</div>
       </div>
 
       <div class="hud-pills-bar" id="bp-hints"></div>
@@ -646,6 +1008,11 @@ export class HudController {
       <div class="accolade-banner" id="bp-accolade">
         <div id="bp-accolade-main"></div>
         <div class="accolade-sub" id="bp-accolade-sub"></div>
+      </div>
+
+      <div class="kill-confirm-banner" id="bp-kill-confirm">
+        <div class="kc-main" id="bp-kc-main"></div>
+        <div class="kc-sub" id="bp-kc-sub"></div>
       </div>
 
       <div class="killfeed" id="bp-killfeed"></div>
@@ -684,9 +1051,22 @@ export class HudController {
     `;
 
     this.elTacticalLayer = this.hudRoot.querySelector('#bp-tactical-layer') as HTMLElement;
+    this.elDmgLayer = this.hudRoot.querySelector('#bp-dmg-layer') as HTMLElement;
     this.elRadarCanvas = this.hudRoot.querySelector('#bp-radar') as HTMLCanvasElement;
     this.radarCtx = this.elRadarCanvas.getContext('2d');
     this.elCrosshair = this.hudRoot.querySelector('#bp-crosshair') as HTMLElement;
+    this.elHitDmg = this.hudRoot.querySelector('#bp-hit-dmg') as HTMLElement;
+    this.elDmgArc = this.hudRoot.querySelector('#bp-dmg-arc') as HTMLElement;
+    this.elDmgVignette = this.hudRoot.querySelector('#bp-dmg-vignette') as HTMLElement;
+    this.elTargetCard = this.hudRoot.querySelector('#bp-target-card') as HTMLElement;
+    this.elTargetName = this.hudRoot.querySelector('#bp-target-name') as HTMLElement;
+    this.elTargetDist = this.hudRoot.querySelector('#bp-target-dist') as HTMLElement;
+    this.elTargetHpNum = this.hudRoot.querySelector('#bp-target-hp-num') as HTMLElement;
+    this.elTargetHpFill = this.hudRoot.querySelector('#bp-target-fill') as HTMLElement;
+    this.elTargetHpGhost = this.hudRoot.querySelector('#bp-target-ghost') as HTMLElement;
+    this.elKillConfirm = this.hudRoot.querySelector('#bp-kill-confirm') as HTMLElement;
+    this.elKillConfirmMain = this.hudRoot.querySelector('#bp-kc-main') as HTMLElement;
+    this.elKillConfirmSub = this.hudRoot.querySelector('#bp-kc-sub') as HTMLElement;
     this.elReloadWrap = this.hudRoot.querySelector('#bp-reload-wrap') as HTMLElement;
     this.elReloadFill = this.hudRoot.querySelector('#bp-reload-fill') as HTMLElement;
     this.elScoreDs = this.hudRoot.querySelector('#bp-score-ds') as HTMLElement;
@@ -1482,8 +1862,4 @@ export class HudController {
       });
     });
   }
-}
-
-function hIdSafe(world: GameWorld): number {
-  return world.getHuman().id;
 }

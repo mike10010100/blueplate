@@ -278,6 +278,7 @@ declare global {
       };
       startMode: (mode: GameModeId) => void;
       triggerVgsShazbot: () => void;
+      stageCombatTargetInFront?: () => void;
     };
   }
 }
@@ -313,6 +314,23 @@ window.__BLUEPLATE__ = {
     input.setMenuOpen(false);
   },
   triggerVgsShazbot: () => triggerQuickVgs('VGS'),
+  stageCombatTargetInFront: () => {
+    const h = world.getHuman();
+    const enemy = world.players.find((pl) => pl.team !== h.team && pl.alive);
+    if (!enemy) return;
+    const dir = forwardFromYawPitch(h.yaw, h.pitch);
+    const dist = 17;
+    const tx = h.pos.x + dir.x * dist;
+    const tz = h.pos.z + dir.z * dist;
+    const aimY = h.pos.y + 1.65 + dir.y * dist;
+    const ty = Math.max(world.map.heightAt(tx, tz) + 2.8, aimY - 0.8);
+    enemy.pos = { x: tx, y: ty, z: tz };
+    // Match 50% Spinfusor inheritance velocity so a moving 320 km/h shot scores a real midair Blue Plate!
+    enemy.vel = { x: h.vel.x * 0.5, y: h.vel.y * 0.5 + 1.8, z: h.vel.z * 0.5 };
+    enemy.grounded = false;
+    enemy.hp = enemy.maxHp;
+    h.fireCooldown = 0;
+  },
 };
 
 hud.openMenu();
@@ -356,7 +374,11 @@ function frame(nowMs: number): void {
         const vol = Math.max(0, 1 - d / 220);
         sound.playExplosion(vol, ev.radius ?? 10);
       } else if (ev.type === 'hit' && ev.actorId === h.id && ev.targetId !== h.id) {
-        sound.playHitmarker(Boolean(ev.isDirect));
+        sound.playHitmarker(Boolean(ev.isDirect), ev.value ?? 200);
+      } else if (ev.type === 'hit' && ev.targetId === h.id && ev.actorId !== h.id) {
+        sound.playDamageTaken(ev.value ?? 150);
+      } else if (ev.type === 'kill' && ev.actorId === h.id && ev.targetId !== h.id) {
+        sound.playKillConfirm();
       } else if (ev.type === 'accolade' && ev.actorId === h.id) {
         sound.playBluePlateChime();
       } else if (ev.type === 'thrust_dash' && ev.actorId === h.id) {
@@ -404,6 +426,7 @@ function frame(nowMs: number): void {
     input.getPromptFamily(),
     input.isAutoSkiActive(),
     tacticalMarkers,
+    (x, y, z) => renderer.projectWorldPoint(x, y, z),
   );
 
   requestAnimationFrame(frame);

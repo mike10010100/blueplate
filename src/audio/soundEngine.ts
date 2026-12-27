@@ -259,19 +259,71 @@ export class SoundEngine {
     osc.stop(t + dur + 0.02);
   }
 
-  playHitmarker(isDirect: boolean): void {
+  playHitmarker(isDirect: boolean, damage = 200): void {
     if (!this.ctx || !this.masterGain || this.muted) return;
     const t = this.ctx.currentTime;
+    const heavy = clamp(damage / 750, 0.15, 1.0);
+
+    // Classic Tribes: Ascend crisp metallic tick + damage-weighted body punch!
+    const hi = this.ctx.createOscillator();
+    const hiGain = this.ctx.createGain();
+    hi.type = isDirect ? 'triangle' : 'sine';
+    const baseFreq = isDirect ? 1680 : 1220 - heavy * 260;
+    hi.frequency.setValueAtTime(baseFreq, t);
+    hi.frequency.exponentialRampToValueAtTime(isDirect ? 2420 : baseFreq * 0.72, t + 0.065);
+    hiGain.gain.setValueAtTime((isDirect ? 0.34 : 0.22) * (0.7 + heavy * 0.3), t);
+    hiGain.gain.exponentialRampToValueAtTime(0.001, t + 0.085);
+    hi.connect(hiGain).connect(this.masterGain);
+    hi.start(t);
+    hi.stop(t + 0.09);
+
+    if (isDirect || damage >= 250) {
+      const body = this.ctx.createOscillator();
+      const bodyGain = this.ctx.createGain();
+      body.type = 'sine';
+      body.frequency.setValueAtTime(isDirect ? 420 : 280, t);
+      body.frequency.exponentialRampToValueAtTime(140, t + 0.09);
+      bodyGain.gain.setValueAtTime(isDirect ? 0.28 : 0.16, t);
+      bodyGain.gain.exponentialRampToValueAtTime(0.001, t + 0.1);
+      body.connect(bodyGain).connect(this.masterGain);
+      body.start(t);
+      body.stop(t + 0.11);
+    }
+  }
+
+  playKillConfirm(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    // Punchy Tribes: Ascend kill confirmation double-bell (K-CHING!)
+    const notes = [659.25, 1318.51];
+    for (let i = 0; i < notes.length; i++) {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      const st = t + i * 0.055;
+      osc.frequency.setValueAtTime(notes[i], st);
+      gain.gain.setValueAtTime(0.32, st);
+      gain.gain.exponentialRampToValueAtTime(0.001, st + 0.24);
+      osc.connect(gain).connect(this.masterGain);
+      osc.start(st);
+      osc.stop(st + 0.26);
+    }
+  }
+
+  playDamageTaken(damage = 150): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const scale = clamp(damage / 500, 0.35, 1.0);
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(isDirect ? 1480 : 960, t);
-    osc.frequency.exponentialRampToValueAtTime(isDirect ? 1960 : 740, t + 0.055);
-    gain.gain.setValueAtTime(isDirect ? 0.25 : 0.14, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(140, t);
+    osc.frequency.exponentialRampToValueAtTime(48, t + 0.12);
+    gain.gain.setValueAtTime(0.26 * scale, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
     osc.connect(gain).connect(this.masterGain);
     osc.start(t);
-    osc.stop(t + 0.08);
+    osc.stop(t + 0.15);
   }
 
   playBluePlateChime(): void {
