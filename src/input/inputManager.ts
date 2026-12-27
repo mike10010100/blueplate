@@ -1,10 +1,19 @@
 import { clamp } from '../sim/detMath';
 import type { PlayerInput } from '../sim/types';
-
-export type KeybindPreset = 'ascend' | 'legions';
+import {
+  type ControlBindings,
+  type GameAction,
+  isGamepadActionPressed,
+  loadControlBindings,
+  type ResolvedPromptFamily,
+  readRadialStick,
+  resolvePromptFamily,
+  saveControlBindings,
+} from './bindings';
 
 export interface InputCallbacks {
-  onVgsKey: (key: string) => boolean; // returns true if VGS consumed the key
+  onVgsKey: (key: string) => boolean;
+  onQuickVgs: (code: 'VGS' | 'VGW') => void;
   onToggleMenu: () => void;
   onToggleCamera: () => void;
   onQuickRespawn: () => void;
@@ -12,28 +21,59 @@ export interface InputCallbacks {
 }
 
 /**
- * Pointer Lock FPS Input Manager:
- * - Tribes: Ascend default bindings:
- *     WASD: Move / Ski Carve | Space: Ski | Right Mouse: Jetpack
- *     Ctrl / Shift / C: Downjet Pack (Legions downward thrusters!)
- *     Left Mouse: Fire | G: Impact Nitron / Grenade | Q / E: Pack Ability (Thrust/Shield)
- *     1 / 2 / Scroll: Weapons | F: Throw/Pass Flag | V: VGS Quick-Chat | C (Shift+C or X): 1st/3rd Camera
+ * Compute smooth dual-zone Right-Stick FPS camera angular velocities (rad/s):
+ * - Inner 0..82% deflection: silky precision curve for tracking midair Blue Plates
+ * - Outer 82..100% deflection: smooth turn-boost ramp so you can whip 180° for disc-jumps!
+ */
+export function computeRightStickLookRates(
+  rawX: number,
+  rawY: number,
+  deadzone: number,
+  lookSensitivity: number,
+  invertY: boolean,
+): { yawRate: number; pitchRate: number; active: boolean } {
+  const stick = readRadialStick(rawX, rawY, deadzone, 1.85);
+  if (stick.mag <= 0.0001) return { yawRate: 0, pitchRate: 0, active: false };
+
+  // Outer peg turn-boost ramp (above 82% stick magnitude -> up to 1.85x yaw spin rate)
+  const rawMag = Math.min(1, Math.hypot(rawX, rawY));
+  const boostZone = clamp((rawMag - 0.82) / 0.18, 0, 1);
+  const outerBoost = 1 + boostZone * boostZone * 0.85;
+
+  const baseYawSpeed = 2.45 * lookSensitivity;
+  const basePitchSpeed = 1.75 * lookSensitivity;
+  const ySign = invertY ? 1 : -1;
+
+  return {
+    yawRate: -stick.x * baseYawSpeed * outerBoost,
+    pitchRate: stick.y * basePitchSpeed * ySign,
+    active: true,
+  };
+}
+
+/**
+ * Unified FPS-Z Input Manager:
+ * - Full Mouse (Pointer Lock) + Keyboard with custom remapping
+ * - Full Independent Twin-Stick Gamepad (Left Stick move/carve + Right Stick independent dual-zone 3D camera!)
+ * - Zero pointer-lock requirement when playing on controller
+ * - Auto-detected PlayStation / Xbox / Nintendo prompts & menu-transition button guard
  */
 export class InputManager {
   private readonly canvas: HTMLCanvasElement;
   private readonly callbacks: InputCallbacks;
 
+  private bindings: ControlBindings = loadControlBindings();
   private keys = new Set<string>();
   private mouseLeft = false;
   private mouseRight = false;
   private pointerLocked = false;
   private menuOpen = true;
+  private suspendedForRemap = false;
+  private usingGamepad = false;
+  private menuGuardUntilMs = 0;
 
   yaw = 0;
   pitch = -0.04;
-  sensitivity = 0.0021;
-  invertY = false;
-  preset: KeybindPreset = 'ascend';
   weaponSlot: 0 | 1 = 0;
 
   private pendingJump = false;
@@ -41,13 +81,46 @@ export class InputManager {
   private pendingPack = false;
   private pendingThrowFlag = false;
 
+  // Gamepad edge-trigger trackers
+  private prevPadJump = false;
+  private prevPadGrenade = false;
+  private prevPadPack = false;
+  private prevPadSwap = false;
+  private prevPadThrowFlag = false;
+  private prevPadCam = false;
+  private prevPadMenu = false;
+  private prevPadRespawn = false;
+  private prevPadShazbot = false;
+  private prevPadWoohoo = false;
+
   constructor(canvas: HTMLCanvasElement, callbacks: InputCallbacks) {
     this.canvas = canvas;
     this.callbacks = callbacks;
     this.attach();
   }
 
+  getBindings(): ControlBindings {
+    return this.bindings;
+  }
+
+  setBindings(next: ControlBindings): void {
+    this.bindings = next;
+    saveControlBindings(next);
+  }
+
+  setSuspendedForRemap(suspended: boolean): void {
+    this.suspendedForRemap = suspended;
+    if (suspended) {
+      this.keys.clear();
+      this.mouseLeft = false;
+      this.mouseRight = false;
+    } else {
+      this.syncPadEdges();
+    }
+  }
+
   setMenuOpen(open: boolean): void {
+    const wasOpen = this.menuOpen;
     this.menuOpen = open;
     if (open) {
       this.keys.clear();
@@ -56,11 +129,15 @@ export class InputManager {
       if (document.pointerLockElement === this.canvas) {
         document.exitPointerLock();
       }
+    } else if (wasOpen) {
+      // Brief guard so confirming "DROP IN & SKI" with Cross/A doesn't fire/jump on frame 1!
+      this.menuGuardUntilMs = performance.now() + 240;
+      this.syncPadEdges();
     }
   }
 
   requestPointerLock(): void {
-    if (this.menuOpen) return;
+    if (this.menuOpen || this.usingGamepad) return;
     if (document.pointerLockElement !== this.canvas) {
       this.canvas.requestPointerLock?.();
     }
@@ -70,34 +147,206 @@ export class InputManager {
     return this.pointerLocked;
   }
 
+  isUsingGamepad(): boolean {
+    return this.usingGamepad;
+  }
+
+  getPrimaryGamepad(): Gamepad | null {
+    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function')
+      return null;
+    return (
+      Array.from(navigator.getGamepads()).find((g): g is Gamepad => Boolean(g?.connected)) ?? null
+    );
+  }
+
+  getPromptFamily(): ResolvedPromptFamily {
+    return resolvePromptFamily(this.bindings.buttonPromptStyle, this.getPrimaryGamepad()?.id);
+  }
+
   setLookAngles(yaw: number, pitch: number): void {
     this.yaw = yaw;
     this.pitch = clamp(pitch, -1.48, 1.48);
   }
 
+  private syncPadEdges(): void {
+    const pad = this.getPrimaryGamepad();
+    if (!pad) return;
+    const dz = this.bindings.gamepadDeadzone;
+    const g = this.bindings.gamepad;
+    this.prevPadJump = isGamepadActionPressed(pad, g.jump, dz);
+    this.prevPadGrenade = isGamepadActionPressed(pad, g.grenade, dz);
+    this.prevPadPack = isGamepadActionPressed(pad, g.pack, dz);
+    this.prevPadSwap = isGamepadActionPressed(pad, g.swapWeapon, dz);
+    this.prevPadThrowFlag = isGamepadActionPressed(pad, g.throwFlag, dz);
+    this.prevPadCam = isGamepadActionPressed(pad, g.camera, dz);
+    this.prevPadMenu = isGamepadActionPressed(pad, g.menu, dz);
+    this.prevPadRespawn = isGamepadActionPressed(pad, g.respawn, dz);
+    this.prevPadShazbot = isGamepadActionPressed(pad, g.vgsShazbot, dz);
+    this.prevPadWoohoo = isGamepadActionPressed(pad, g.vgsWoohoo, dz);
+  }
+
+  private isKeyActionDown(action: GameAction): boolean {
+    const list = this.bindings.keyboard[action];
+    if (!list) return false;
+    for (let i = 0; i < list.length; i++) {
+      if (this.keys.has(list[i])) return true;
+    }
+    return false;
+  }
+
+  private isKeyBound(action: GameAction, code: string): boolean {
+    return this.bindings.keyboard[action]?.includes(code) ?? false;
+  }
+
+  /**
+   * Poll independent twin-stick camera & gamepad inputs once per render frame (`frameDt`),
+   * updating `this.yaw` and `this.pitch` smoothly at display refresh rate!
+   */
+  pollGamepadCameraAndActions(frameDt: number, nowMs = performance.now()): void {
+    if (this.suspendedForRemap) return;
+    const pad = this.getPrimaryGamepad();
+    if (!pad) return;
+
+    const dz = this.bindings.gamepadDeadzone;
+    const g = this.bindings.gamepad;
+
+    // Even when menu is closed, allow Options / DualSense Touchpad to open menu immediately
+    const curMenu = isGamepadActionPressed(pad, g.menu, dz);
+    if (!this.menuOpen && curMenu && !this.prevPadMenu && nowMs >= this.menuGuardUntilMs) {
+      this.usingGamepad = true;
+      this.prevPadMenu = curMenu;
+      this.callbacks.onToggleMenu();
+      return;
+    }
+    this.prevPadMenu = curMenu;
+
+    if (this.menuOpen) return;
+
+    // Independent Right-Stick (or Left-Stick in Southpaw) camera yaw/pitch manipulation!
+    const lookXAxis = this.bindings.southpawSticks ? 0 : 2;
+    const lookYAxis = this.bindings.southpawSticks ? 1 : 3;
+    const look = computeRightStickLookRates(
+      pad.axes[lookXAxis] ?? 0,
+      pad.axes[lookYAxis] ?? 0,
+      dz,
+      this.bindings.lookSensitivity,
+      this.bindings.invertY,
+    );
+    if (look.active) {
+      this.usingGamepad = true;
+      this.yaw += look.yawRate * frameDt;
+      this.pitch = clamp(this.pitch + look.pitchRate * frameDt, -1.48, 1.48);
+    }
+
+    const guarded = nowMs < this.menuGuardUntilMs;
+
+    const curJump = isGamepadActionPressed(pad, g.jump, dz);
+    const curGrenade = isGamepadActionPressed(pad, g.grenade, dz);
+    const curPack = isGamepadActionPressed(pad, g.pack, dz);
+    const curSwap = isGamepadActionPressed(pad, g.swapWeapon, dz);
+    const curThrowFlag = isGamepadActionPressed(pad, g.throwFlag, dz);
+    const curCam = isGamepadActionPressed(pad, g.camera, dz);
+    const curRespawn = isGamepadActionPressed(pad, g.respawn, dz);
+    const curShazbot = isGamepadActionPressed(pad, g.vgsShazbot, dz);
+    const curWoohoo = isGamepadActionPressed(pad, g.vgsWoohoo, dz);
+
+    if (!guarded) {
+      if (curJump && !this.prevPadJump) {
+        this.usingGamepad = true;
+        this.pendingJump = true;
+      }
+      if (curGrenade && !this.prevPadGrenade) {
+        this.usingGamepad = true;
+        this.pendingGrenade = true;
+      }
+      if (curPack && !this.prevPadPack) {
+        this.usingGamepad = true;
+        this.pendingPack = true;
+      }
+      if (curSwap && !this.prevPadSwap) {
+        this.usingGamepad = true;
+        this.weaponSlot = this.weaponSlot === 0 ? 1 : 0;
+      }
+      if (curThrowFlag && !this.prevPadThrowFlag) {
+        this.usingGamepad = true;
+        this.pendingThrowFlag = true;
+      }
+      if (curCam && !this.prevPadCam) {
+        this.usingGamepad = true;
+        this.callbacks.onToggleCamera();
+      }
+      if (curRespawn && !this.prevPadRespawn) {
+        this.usingGamepad = true;
+        this.callbacks.onQuickRespawn();
+      }
+      if (curShazbot && !this.prevPadShazbot) {
+        this.usingGamepad = true;
+        this.callbacks.onQuickVgs('VGS');
+      }
+      if (curWoohoo && !this.prevPadWoohoo) {
+        this.usingGamepad = true;
+        this.callbacks.onQuickVgs('VGW');
+      }
+    }
+
+    this.prevPadJump = curJump;
+    this.prevPadGrenade = curGrenade;
+    this.prevPadPack = curPack;
+    this.prevPadSwap = curSwap;
+    this.prevPadThrowFlag = curThrowFlag;
+    this.prevPadCam = curCam;
+    this.prevPadRespawn = curRespawn;
+    this.prevPadShazbot = curShazbot;
+    this.prevPadWoohoo = curWoohoo;
+  }
+
   sampleInput(): PlayerInput {
-    const fwd =
+    let fwd =
       (this.keys.has('KeyW') || this.keys.has('ArrowUp') ? 1 : 0) -
       (this.keys.has('KeyS') || this.keys.has('ArrowDown') ? 1 : 0);
-    const right =
+    let right =
       (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
       (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
 
-    const ski =
-      this.preset === 'ascend'
-        ? this.keys.has('Space')
-        : this.keys.has('ShiftLeft') || this.keys.has('ShiftRight');
+    let ski = this.isKeyActionDown('ski');
+    let jet = this.mouseRight || this.isKeyActionDown('jet');
+    let downjet = this.isKeyActionDown('downjet');
+    let fire = this.mouseLeft || this.isKeyActionDown('fire');
 
-    const jet =
-      this.preset === 'ascend' ? this.mouseRight : this.mouseRight || this.keys.has('Space');
+    // Merge continuous analog Left-Stick movement + triggers/bumpers from active gamepad
+    const pad = this.getPrimaryGamepad();
+    const nowMs = performance.now();
+    if (pad && !this.menuOpen && !this.suspendedForRemap) {
+      const dz = this.bindings.gamepadDeadzone;
+      const moveXAxis = this.bindings.southpawSticks ? 2 : 0;
+      const moveYAxis = this.bindings.southpawSticks ? 3 : 1;
+      const moveStick = readRadialStick(
+        pad.axes[moveXAxis] ?? 0,
+        pad.axes[moveYAxis] ?? 0,
+        dz,
+        1.35,
+      );
+      if (moveStick.mag > 0.01) {
+        this.usingGamepad = true;
+        right = clamp(right + moveStick.x, -1, 1);
+        fwd = clamp(fwd - moveStick.y, -1, 1);
+      }
 
-    const downjet =
-      this.preset === 'ascend'
-        ? this.keys.has('ControlLeft') ||
-          this.keys.has('ControlRight') ||
-          this.keys.has('ShiftLeft') ||
-          this.keys.has('ShiftRight')
-        : this.keys.has('ControlLeft') || this.keys.has('ControlRight') || this.keys.has('KeyC');
+      if (nowMs >= this.menuGuardUntilMs) {
+        const g = this.bindings.gamepad;
+        const pSki = isGamepadActionPressed(pad, g.ski, dz);
+        const pJet = isGamepadActionPressed(pad, g.jet, dz);
+        const pDownjet = isGamepadActionPressed(pad, g.downjet, dz);
+        const pFire = isGamepadActionPressed(pad, g.fire, dz);
+        if (pSki || pJet || pDownjet || pFire) {
+          this.usingGamepad = true;
+        }
+        ski = ski || pSki;
+        jet = jet || pJet;
+        downjet = downjet || pDownjet;
+        fire = fire || pFire;
+      }
+    }
 
     const input: PlayerInput = {
       moveForward: this.menuOpen ? 0 : fwd,
@@ -108,14 +357,13 @@ export class InputManager {
       jet: !this.menuOpen && jet,
       downjet: !this.menuOpen && downjet,
       jump: !this.menuOpen && this.pendingJump,
-      fire: !this.menuOpen && this.mouseLeft,
+      fire: !this.menuOpen && fire,
       grenade: !this.menuOpen && this.pendingGrenade,
       packActivate: !this.menuOpen && this.pendingPack,
       weaponSlot: this.weaponSlot,
       throwFlag: !this.menuOpen && this.pendingThrowFlag,
     };
 
-    // Consume edge-triggered actions
     this.pendingJump = false;
     this.pendingGrenade = false;
     this.pendingPack = false;
@@ -133,20 +381,28 @@ export class InputManager {
       this.callbacks.onPointerLockChange(this.pointerLocked);
     });
 
+    window.addEventListener('gamepadconnected', () => {
+      this.usingGamepad = true;
+      this.syncPadEdges();
+    });
+
     window.addEventListener('mousemove', (e) => {
       if (!this.pointerLocked || this.menuOpen) return;
-      // Guard against browser pointer-lock spike glitches
+      if (Math.abs(e.movementX) > 1 || Math.abs(e.movementY) > 1) {
+        this.usingGamepad = false;
+      }
       const dx = clamp(e.movementX, -140, 140);
       const dy = clamp(e.movementY, -140, 140);
-      this.yaw -= dx * this.sensitivity;
-      const sign = this.invertY ? 1 : -1;
-      this.pitch = clamp(this.pitch + dy * this.sensitivity * sign, -1.48, 1.48);
+      this.yaw -= dx * this.bindings.mouseSensitivity;
+      const sign = this.bindings.invertY ? 1 : -1;
+      this.pitch = clamp(this.pitch + dy * this.bindings.mouseSensitivity * sign, -1.48, 1.48);
     });
 
     this.canvas.addEventListener('mousedown', (e) => {
-      if (this.menuOpen) return;
+      if (this.menuOpen || this.suspendedForRemap) return;
+      this.usingGamepad = false;
       if (!this.pointerLocked) {
-        this.requestPointerLock();
+        this.canvas.requestPointerLock?.();
       }
       if (e.button === 0) this.mouseLeft = true;
       if (e.button === 2) this.mouseRight = true;
@@ -173,6 +429,7 @@ export class InputManager {
     );
 
     window.addEventListener('keydown', (e) => {
+      if (this.suspendedForRemap) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -181,15 +438,15 @@ export class InputManager {
         return;
       }
 
-      if (e.code === 'Tab' || e.code === 'KeyB') {
+      if (this.isKeyBound('menu', e.code)) {
         e.preventDefault();
         this.callbacks.onToggleMenu();
         return;
       }
 
       if (this.menuOpen) return;
+      this.usingGamepad = false;
 
-      // VGS quick-chat intercepts letter keys when active (or starts on 'V')
       if (e.key.length === 1 && /^[a-zA-Z]$/.test(e.key)) {
         if (this.callbacks.onVgsKey(e.key)) {
           e.preventDefault();
@@ -205,12 +462,13 @@ export class InputManager {
       if (!e.repeat) {
         if (e.code === 'Digit1') this.weaponSlot = 0;
         if (e.code === 'Digit2') this.weaponSlot = 1;
-        if (e.code === 'KeyG') this.pendingGrenade = true;
-        if (e.code === 'KeyQ' || e.code === 'KeyE') this.pendingPack = true;
-        if (e.code === 'KeyF') this.pendingThrowFlag = true;
-        if (e.code === 'KeyX') this.callbacks.onToggleCamera();
-        if (e.code === 'KeyR') this.callbacks.onQuickRespawn();
-        if (e.code === 'Space' && this.preset === 'ascend') this.pendingJump = true;
+        if (this.isKeyBound('swapWeapon', e.code)) this.weaponSlot = this.weaponSlot === 0 ? 1 : 0;
+        if (this.isKeyBound('grenade', e.code)) this.pendingGrenade = true;
+        if (this.isKeyBound('pack', e.code)) this.pendingPack = true;
+        if (this.isKeyBound('throwFlag', e.code)) this.pendingThrowFlag = true;
+        if (this.isKeyBound('camera', e.code)) this.callbacks.onToggleCamera();
+        if (this.isKeyBound('respawn', e.code)) this.callbacks.onQuickRespawn();
+        if (this.isKeyBound('jump', e.code)) this.pendingJump = true;
       }
 
       if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown') {

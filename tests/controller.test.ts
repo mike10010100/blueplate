@@ -1,0 +1,157 @@
+import { describe, expect, it } from 'vitest';
+import {
+  applyGamepadPreset,
+  createDefaultBindings,
+  detectGamepadFamily,
+  formatGamepadBinding,
+  readRadialStick,
+} from '../src/input/bindings';
+import {
+  buildDualSenseReport,
+  computeDualSenseCrc32,
+  computeFpsLedState,
+  computeFpsTriggerPair,
+  DUALSENSE_BT_OUTPUT_PAYLOAD_SIZE,
+  DUALSENSE_BT_OUTPUT_REPORT_ID,
+  DUALSENSE_USB_OUTPUT_PAYLOAD_SIZE,
+  DUALSENSE_USB_OUTPUT_REPORT_ID,
+  encodeTriggerOff,
+  encodeTriggerWeapon,
+  TRIGGER_MODE_FEEDBACK,
+  TRIGGER_MODE_VIBRATION,
+  TRIGGER_MODE_WEAPON,
+} from '../src/input/dualsenseHaptics';
+import { HapticsEngine } from '../src/input/haptics';
+import { computeRightStickLookRates } from '../src/input/inputManager';
+import { GameWorld } from '../src/sim/world';
+
+describe('BLUEPLATE controller bindings & independent twin-stick camera', () => {
+  it('applies radial deadzone and dual-zone Right-Stick turn boost for independent FPS aim', () => {
+    // Inside deadzone -> zero camera drift
+    expect(computeRightStickLookRates(0.05, -0.05, 0.12, 1.0, false).active).toBe(false);
+
+    // Precision inner zone vs outer peg turn boost (180° disc-jump flick!)
+    const inner = computeRightStickLookRates(0.55, 0, 0.12, 1.0, false);
+    const outer = computeRightStickLookRates(1.0, 0, 0.12, 1.0, false);
+    expect(inner.active).toBe(true);
+    expect(inner.yawRate).toBeLessThan(0); // Push right -> turn right (-yaw)
+    expect(Math.abs(outer.yawRate)).toBeGreaterThan(Math.abs(inner.yawRate) * 3.0);
+
+    // Invert Y flips pitch sign cleanly
+    const normUp = computeRightStickLookRates(0, -0.7, 0.12, 1.0, false);
+    const invUp = computeRightStickLookRates(0, -0.7, 0.12, 1.0, true);
+    expect(normUp.pitchRate).toBeGreaterThan(0);
+    expect(invUp.pitchRate).toBeLessThan(0);
+
+    // Radial deadzone preserves clean unit vector magnitude
+    const stick = readRadialStick(0.8, 0.6, 0.12, 1.0);
+    expect(stick.mag).toBeCloseTo(1, 2);
+  });
+
+  it('supports Bumper Ski, Trigger Ski, and Southpaw presets + auto glyph families', () => {
+    const def = createDefaultBindings();
+    expect(def.gamepad.ski[0]).toEqual({ kind: 'button', index: 4 }); // L1
+    expect(def.gamepad.jet[0]).toEqual({ kind: 'button', index: 6 }); // L2
+    expect(def.gamepad.downjet[0]).toEqual({ kind: 'button', index: 5 }); // R1
+    expect(def.gamepad.fire[0]).toEqual({ kind: 'button', index: 7 }); // R2
+
+    const trig = applyGamepadPreset(def, 'triggers-ski');
+    expect(trig.gamepad.ski[0]).toEqual({ kind: 'button', index: 6 }); // L2
+    expect(trig.gamepad.jet[0]).toEqual({ kind: 'button', index: 4 }); // L1
+
+    const sp = applyGamepadPreset(def, 'southpaw');
+    expect(sp.southpawSticks).toBe(true);
+
+    expect(
+      detectGamepadFamily('DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c)'),
+    ).toBe('playstation');
+    expect(detectGamepadFamily('Xbox Wireless Controller (XInput)')).toBe('xbox');
+    expect(detectGamepadFamily('Nintendo Switch Pro Controller')).toBe('nintendo');
+    expect(formatGamepadBinding({ kind: 'button', index: 4 }, 'playstation')).toBe('L1');
+    expect(formatGamepadBinding({ kind: 'button', index: 4 }, 'xbox')).toBe('LB');
+  });
+});
+
+describe('PS5 DualSense WebHID packets, FPS adaptive triggers, LEDs & haptics', () => {
+  it('builds hardware-valid USB (0x02) and Bluetooth (0x31 + CRC32) DualSense HID packets', () => {
+    const r2 = encodeTriggerWeapon(2, 5, 7);
+    const l2 = encodeTriggerOff();
+
+    const usb = buildDualSenseReport(
+      'usb',
+      r2,
+      l2,
+      0,
+      { left: 180, right: 90, useV2: true },
+      {
+        rgb: [0, 210, 255],
+        playerMask: 0x1f,
+      },
+    );
+    expect(usb.reportId).toBe(DUALSENSE_USB_OUTPUT_REPORT_ID);
+    expect(usb.data.byteLength).toBe(DUALSENSE_USB_OUTPUT_PAYLOAD_SIZE);
+    expect(usb.data[10]).toBe(TRIGGER_MODE_WEAPON);
+    expect(usb.data[44]).toBe(0);
+    expect(usb.data[45]).toBe(210);
+    expect(usb.data[46]).toBe(255);
+
+    const bt = buildDualSenseReport('bluetooth', r2, l2, 3, { left: 120, right: 60, useV2: true });
+    expect(bt.reportId).toBe(DUALSENSE_BT_OUTPUT_REPORT_ID);
+    expect(bt.data.byteLength).toBe(DUALSENSE_BT_OUTPUT_PAYLOAD_SIZE);
+    const expectedCrc = computeDualSenseCrc32([0xa2, 0x31], bt.data.subarray(0, 73));
+    const dv = new DataView(bt.data.buffer);
+    expect(dv.getUint32(73, true)).toBe(expectedCrc);
+  });
+
+  it('maps Spinfusor detent, Chaingun vibration, low-energy L2 sputter, and energy/speed LEDs', () => {
+    const w = new GameWorld({ mode: 'ctf', humanClass: 'light', humanPack: 'downjet' });
+    const h = w.getHuman();
+
+    // Armed Light Spinfusor -> R2 Weapon detent (0x25), L2 Slope Feedback (0x21)
+    h.activeSlot = 0;
+    h.fireCooldown = 0;
+    const readyPair = computeFpsTriggerPair(h, 0.8, false);
+    expect(readyPair.r2[0]).toBe(TRIGGER_MODE_WEAPON);
+    expect(readyPair.l2[0]).toBe(TRIGGER_MODE_FEEDBACK);
+
+    // Firing Chaingun -> R2 rotary Vibration (0x26)
+    h.activeSlot = 1;
+    h.fireCooldown = 0.08;
+    const chainPair = computeFpsTriggerPair(h, 0.8, false);
+    expect(chainPair.r2[0]).toBe(TRIGGER_MODE_VIBRATION);
+
+    // Low jetpack energy while jetting -> L2 warning Vibration (0x26)
+    h.energy = 10;
+    h.jetting = true;
+    const lowPair = computeFpsTriggerPair(h, 0.8, false);
+    expect(lowPair.l2[0]).toBe(TRIGGER_MODE_VIBRATION);
+
+    // Downjetting / 260 km/h shifts DualSense Lightbar to blazing Amber-Gold
+    h.energy = h.maxEnergy;
+    h.downjetting = true;
+    const led = computeFpsLedState(h, 1000, false, 0, 0);
+    expect(led.rgb).toEqual([255, 165, 24]);
+    expect(led.playerMask).toBe(0x1f);
+  });
+
+  it('produces silent weightless airborne ski haptics and punchy touchdown + recoil frames', () => {
+    const w = new GameWorld({ mode: 'sandbox', humanClass: 'light', humanPack: 'downjet' });
+    const h = w.getHuman();
+    const eng = new HapticsEngine();
+
+    // Airborne -> strictly silent ski hum
+    h.grounded = false;
+    h.skiing = true;
+    h.vel = { x: 0, y: -25, z: -50 };
+    const airFrame = eng.computeFrame(h, 1.0, 100, false);
+    expect(airFrame.strong).toBe(0);
+    expect(airFrame.weak).toBe(0);
+
+    // Touchdown -> crisp shock-absorber impact thud + ski hover hum
+    h.grounded = true;
+    h.vel = { x: 0, y: 0, z: -50 };
+    const landFrame = eng.computeFrame(h, 1.0, 120, false);
+    expect(landFrame.strong).toBeGreaterThan(0.5);
+    expect(landFrame.highPriority).toBe(true);
+  });
+});

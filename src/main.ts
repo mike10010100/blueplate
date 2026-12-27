@@ -1,5 +1,7 @@
 import './styles/main.css';
 import { SoundEngine } from './audio/soundEngine';
+import { GamepadUiNavigator } from './input/gamepadNav';
+import { HapticsEngine } from './input/haptics';
 import { InputManager } from './input/inputManager';
 import { BlueplateRenderer } from './render/renderer';
 import { dist3, len3, MS_TO_KMH, SIM_DT } from './sim/detMath';
@@ -16,6 +18,7 @@ const overlayRoot = document.getElementById('overlay-root') as HTMLElement;
 
 const atproto = new BlueplateAtprotoClient();
 const sound = new SoundEngine();
+const haptics = new HapticsEngine();
 const vgs = new VgsController();
 
 let currentSelection: MenuSelection = {
@@ -48,6 +51,71 @@ function createWorldFromSelection(sel: MenuSelection, handle: string): GameWorld
     KATABATIC_SPIRE,
   );
 }
+
+function triggerQuickVgs(code: 'VGS' | 'VGW'): void {
+  const text = code === 'VGS' ? 'Shazbot!' : 'Woohoo!';
+  const pitch = code === 'VGS' ? 0.92 : 1.15;
+  const h = world.getHuman();
+  hud.pushVgsEntry({
+    id: nextVgsId++,
+    timeSec: world.timeSec,
+    senderHandle: h.handle,
+    team: h.team,
+    code,
+    text,
+    scope: 'global',
+  });
+  sound.unlock();
+  sound.playVgsCallout(text, pitch);
+}
+
+function toggleMenu(): void {
+  if (hud.isMenuOpen()) {
+    hud.closeMenu();
+    input.setMenuOpen(false);
+  } else {
+    vgs.cancel();
+    input.setMenuOpen(true);
+    hud.openMenu();
+    gamepadNav.syncSnapshot();
+  }
+}
+
+const input = new InputManager(canvas, {
+  onVgsKey: (key) => {
+    const wasOpen = vgs.isOpen();
+    const leaf = vgs.handleKey(key);
+    if (leaf) {
+      const h = world.getHuman();
+      hud.pushVgsEntry({
+        id: nextVgsId++,
+        timeSec: world.timeSec,
+        senderHandle: h.handle,
+        team: h.team,
+        code: leaf.code,
+        text: leaf.text,
+        scope: leaf.scope,
+      });
+      sound.playVgsCallout(leaf.text, leaf.pitch);
+      return true;
+    }
+    return wasOpen || vgs.isOpen();
+  },
+  onQuickVgs: (code) => triggerQuickVgs(code),
+  onToggleMenu: () => toggleMenu(),
+  onToggleCamera: () => {
+    renderer.thirdPerson = !renderer.thirdPerson;
+    currentSelection.thirdPerson = renderer.thirdPerson;
+  },
+  onQuickRespawn: () => {
+    const h = world.getHuman();
+    world.respawnPlayer(h);
+    input.setLookAngles(h.yaw, h.pitch);
+  },
+  onPointerLockChange: () => {
+    // HUD updates lock prompt automatically each frame
+  },
+});
 
 const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
   onApplyAndPlay: (sel, restartMatch) => {
@@ -83,53 +151,53 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
       onlyOpenSlots: true,
     });
   },
+  getBindings: () => input.getBindings(),
+  onUpdateBindings: (next) => input.setBindings(next),
+  onCaptureStateChange: (capturing) => {
+    input.setSuspendedForRemap(capturing);
+    gamepadNav.setSuspended(capturing);
+  },
+  getDualSenseStatus: () => haptics.getDualSenseStatus(),
+  onConnectDualSense: async () => {
+    const b = input.getBindings();
+    return haptics.dualSense.requestConnect(b.triggerResistanceIntensity, b.hapticsIntensity);
+  },
+  onPlayHapticDemo: (cue) => {
+    const b = input.getBindings();
+    haptics.playDemo(
+      cue,
+      b.triggerResistanceIntensity,
+      b.hapticsIntensity,
+      input.getPrimaryGamepad(),
+    );
+  },
 });
 
-const input = new InputManager(canvas, {
-  onVgsKey: (key) => {
-    const wasOpen = vgs.isOpen();
-    const leaf = vgs.handleKey(key);
-    if (leaf) {
-      const h = world.getHuman();
-      hud.pushVgsEntry({
-        id: nextVgsId++,
-        timeSec: world.timeSec,
-        senderHandle: h.handle,
-        team: h.team,
-        code: leaf.code,
-        text: leaf.text,
-        scope: leaf.scope,
-      });
-      sound.playVgsCallout(leaf.text, leaf.pitch);
-      return true;
-    }
-    return wasOpen || vgs.isOpen();
-  },
-  onToggleMenu: () => {
+const gamepadNav = new GamepadUiNavigator({
+  getActiveScope: () => hud.getActiveDialogElement(),
+  getBindings: () => input.getBindings(),
+  onBack: () => {
     if (hud.isMenuOpen()) {
       hud.closeMenu();
       input.setMenuOpen(false);
-    } else {
-      vgs.cancel();
-      input.setMenuOpen(true);
-      hud.openMenu();
     }
   },
-  onToggleCamera: () => {
-    renderer.thirdPerson = !renderer.thirdPerson;
-    currentSelection.thirdPerson = renderer.thirdPerson;
-  },
-  onQuickRespawn: () => {
-    const h = world.getHuman();
-    world.respawnPlayer(h);
-    input.setLookAngles(h.yaw, h.pitch);
-  },
-  onPointerLockChange: () => {
-    // HUD updates lock banner automatically each frame
+  onMenuToggle: () => toggleMenu(),
+  onFeedback: () => {
+    const b = input.getBindings();
+    haptics.playMenuTick(input.getPrimaryGamepad(), b.hapticsEnabled, b.hapticsIntensity);
   },
 });
 
-// Initialize ATProto OAuth session in background (restores handle if returning from Bluesky OAuth)
+// PS5 DualSense hardware Touchpad Click via WebHID always toggles menu seamlessly!
+haptics.dualSense.onTouchpadClick(() => {
+  if (!hud.isCapturingRemap()) toggleMenu();
+});
+haptics.dualSense.onStatusChange(() => {
+  hud.refreshDualSenseUi();
+});
+
+// Initialize ATProto OAuth session in background
 void atproto.init().then((identity) => {
   if (identity) {
     hud.setAtprotoHandle(identity.handle);
@@ -137,7 +205,6 @@ void atproto.init().then((identity) => {
   }
 });
 
-// Expose lightweight inspection hooks for headless E2E verification
 declare global {
   interface Window {
     __BLUEPLATE__?: {
@@ -152,6 +219,9 @@ declare global {
         bluePlates: number;
         teamScores: [number, number];
         menuOpen: boolean;
+        yaw: number;
+        pitch: number;
+        usingGamepad: boolean;
       };
       startMode: (mode: GameModeId) => void;
       triggerVgsShazbot: () => void;
@@ -173,6 +243,9 @@ window.__BLUEPLATE__ = {
       bluePlates: h.bluePlates,
       teamScores: [...world.teamScores] as [number, number],
       menuOpen: hud.isMenuOpen(),
+      yaw: h.yaw,
+      pitch: h.pitch,
+      usingGamepad: input.isUsingGamepad(),
     };
   },
   startMode: (mode: GameModeId) => {
@@ -181,26 +254,9 @@ window.__BLUEPLATE__ = {
     hud.closeMenu();
     input.setMenuOpen(false);
   },
-  triggerVgsShazbot: () => {
-    vgs.handleKey('V');
-    vgs.handleKey('G');
-    const leaf = vgs.handleKey('S');
-    if (leaf) {
-      const h = world.getHuman();
-      hud.pushVgsEntry({
-        id: nextVgsId++,
-        timeSec: world.timeSec,
-        senderHandle: h.handle,
-        team: h.team,
-        code: leaf.code,
-        text: leaf.text,
-        scope: leaf.scope,
-      });
-    }
-  },
+  triggerVgsShazbot: () => triggerQuickVgs('VGS'),
 };
 
-// Open start menu cleanly on boot
 hud.openMenu();
 input.setMenuOpen(true);
 
@@ -210,6 +266,10 @@ let accumulator = 0;
 function frame(nowMs: number): void {
   const frameDt = Math.min(0.05, Math.max(0, (nowMs - lastTimeMs) / 1000));
   lastTimeMs = nowMs;
+
+  // Poll controller UI navigator (when menu open) AND independent twin-stick camera (when playing)
+  gamepadNav.poll(nowMs);
+  input.pollGamepadCameraAndActions(frameDt, nowMs);
 
   const humanInput = input.sampleInput();
   accumulator += frameDt;
@@ -221,8 +281,8 @@ function frame(nowMs: number): void {
 
     renderer.ingestEvents(events, h.id);
     hud.ingestEvents(events, world);
+    haptics.ingestEvents(events, h, nowMs);
 
-    // Spatialized audio feedback for this step
     for (const ev of events) {
       if (ev.type === 'weapon_fire' && ev.weaponId && ev.pos) {
         const d = dist3(h.pos, ev.pos);
@@ -252,6 +312,7 @@ function frame(nowMs: number): void {
   }
 
   const h = world.getHuman();
+  const b = input.getBindings();
   sound.updateContinuous({
     speedKmh: len3(h.vel.x, h.vel.y, h.vel.z) * MS_TO_KMH,
     grounded: h.grounded,
@@ -261,8 +322,18 @@ function frame(nowMs: number): void {
     alive: h.alive,
   });
 
+  haptics.dispatch({
+    player: h,
+    pad: input.getPrimaryGamepad(),
+    enabled: b.hapticsEnabled,
+    intensity: b.hapticsIntensity,
+    triggerIntensity: b.triggerResistanceIntensity,
+    menuOpen: hud.isMenuOpen(),
+    nowMs,
+  });
+
   renderer.render(world, frameDt);
-  hud.update(world, vgs, input.isPointerLocked());
+  hud.update(world, vgs, input.isPointerLocked(), input.isUsingGamepad(), input.getPromptFamily());
 
   requestAnimationFrame(frame);
 }

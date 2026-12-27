@@ -78,6 +78,11 @@ async function main(): Promise<void> {
       await page.goto(url, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('dialog#blueplate-menu[open]', { timeout: 10_000 });
 
+      // Verify Controller & DualSense Lab tab renders cleanly inside native <dialog>
+      await page.click('button[data-menu-tab="controller"]');
+      await page.waitForSelector('button[data-demo-cue="spinfusor"]', { timeout: 5000 });
+      await page.click('button[data-menu-tab="loadout"]');
+
       // Verify class switching inside native <dialog>
       await page.click('button[data-class="heavy"]');
       await page.click('button[data-class="light"]');
@@ -97,6 +102,50 @@ async function main(): Promise<void> {
       if (state1.playerCount !== 10) {
         throw new Error(`Expected 10 players in 5v5 CTF, got ${state1.playerCount}`);
       }
+
+      // Verify independent Right-Stick camera manipulation via mocked DualSense Gamepad!
+      await page.evaluate(`(() => {
+        const fakeButtons = Array.from({ length: 18 }, (_, i) => ({
+          pressed: i === 4,
+          touched: i === 4,
+          value: i === 4 ? 1 : 0,
+        }));
+        const fakePad = {
+          id: 'DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c)',
+          index: 0,
+          connected: true,
+          mapping: 'standard',
+          axes: [0, -0.9, 0.85, -0.45],
+          buttons: fakeButtons,
+          timestamp: performance.now(),
+        };
+        Object.defineProperty(navigator, 'getGamepads', {
+          configurable: true,
+          value: function () { return [fakePad]; },
+        });
+      })()`);
+      await page.waitForTimeout(700);
+
+      const gpState = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      if (!gpState?.usingGamepad) {
+        throw new Error(`Expected controller activation, got ${JSON.stringify(gpState)}`);
+      }
+      if (
+        Math.abs(gpState.yaw - state1.yaw) < 0.12 ||
+        Math.abs(gpState.pitch - state1.pitch) < 0.03
+      ) {
+        throw new Error(
+          `Independent Right-Stick camera did not rotate! before=(${state1.yaw.toFixed(2)},${state1.pitch.toFixed(2)}) after=(${gpState.yaw.toFixed(2)},${gpState.pitch.toFixed(2)})`,
+        );
+      }
+
+      // Release virtual gamepad back to neutral before VGS & screenshot
+      await page.evaluate(`(() => {
+        Object.defineProperty(navigator, 'getGamepads', {
+          configurable: true,
+          value: function () { return []; },
+        });
+      })()`);
 
       // Trigger VGS "Shazbot!" and hold Space + W to ski downhill
       await page.evaluate(() => window.__BLUEPLATE__?.triggerVgsShazbot());
