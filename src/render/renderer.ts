@@ -1,105 +1,207 @@
 import * as THREE from 'three';
 import { ARMOR_CLASSES, WEAPONS } from '../content/loadouts';
-import { clamp, forwardFromYawPitch, len3, MS_TO_KMH } from '../sim/detMath';
+import { clamp, forwardFromYawPitch, horizontalBasis, len3, MS_TO_KMH } from '../sim/detMath';
 import type {
-  ArmorClassId,
   MapDefinition,
-  PlayerState,
   ProjectileState,
   SimEvent,
   TargetDrone,
   TeamId,
+  WeaponId,
 } from '../sim/types';
 import type { GameWorld } from '../sim/world';
+import {
+  buildPlayerVisualRig,
+  buildViewmodelRig,
+  type PlayerVisualRig,
+  syncViewmodelWeaponStyle,
+  updatePlayerIffIfNeeded,
+  type ViewmodelRig,
+} from './models';
+import {
+  ALPINE_FOG_COLOR,
+  ALPINE_FOG_DENSITY,
+  createAlpineSkyMaterial,
+  createAlpineTerrainMaterial,
+  createBloomExtractMaterial,
+  createCompositeMaterial,
+  createFacetAlloyMaterial,
+  createKawaseBlurMaterial,
+} from './shaders';
+import { VfxEngine } from './vfx';
+import { type AnimatedWorldProps, buildKatabaticWorldProps } from './worldProps';
 
-interface ExplosionFx {
-  mesh: THREE.Mesh;
-  ring: THREE.Mesh;
-  age: number;
-  maxAge: number;
-  maxRadius: number;
-}
-
-interface PlayerVisual {
-  group: THREE.Group;
-  bodyMat: THREE.MeshStandardMaterial;
-  jetFlame: THREE.Mesh;
-  downjetFlame: THREE.Mesh;
-  shieldShell: THREE.Mesh;
-  skiGlowL: THREE.Mesh;
-  skiGlowR: THREE.Mesh;
-  armorClass: ArmorClassId;
+function createResilientWebGLRenderer(canvas: HTMLCanvasElement): {
+  renderer: THREE.WebGLRenderer;
+  fallbackMode: boolean;
+} {
+  try {
+    return {
+      renderer: new THREE.WebGLRenderer({
+        canvas,
+        antialias: true,
+        powerPreference: 'high-performance',
+        alpha: false,
+      }),
+      fallbackMode: false,
+    };
+  } catch {
+    return {
+      renderer: new THREE.WebGLRenderer({
+        canvas,
+        antialias: false,
+        powerPreference: 'default',
+        failIfMajorPerformanceCaveat: false,
+        alpha: false,
+      }),
+      fallbackMode: true,
+    };
+  }
 }
 
 /**
- * Stylized High-Readability 3D Renderer (Three.js WebGL 2):
- * - Custom GLSL alpine contour/slope terrain shader so downhill ski bowls read effortlessly at 300+ km/h
- * - Distinct Light / Medium / Heavy sci-fi exo-suit silhouettes with glowing ski boots, jet plumes & Downjet flares
- * - First-person viewmodel with luminous spinning Spinfusor plasma disc + toggleable 3rd-person camera
- * - Dynamic speed-reactive FOV, vibrant glowing projectiles, expanding shockwave explosions & animated CTF flags
+ * Art-Directed Stylized High-Readability 3D FPS-Z Renderer:
+ * - Multi-octave procedural alpine snow/ice/granite terrain shader + animated cloud/aurora sky dome
+ * - Sculpted multi-part sci-fi bases, Katabatic Spire Arch, glowing slalom pylons, 220 alpine pines,
+ *   150 boulders, and a 48-peak 360° distant mountain skyline
+ * - Multi-part faceted Light/Medium/Heavy exo-suits with floating 3D IFF chevrons + HP bars
+ * - Distinct sculpted first-person weapon viewmodels (Spinfusor, 4-barrel Chaingun, heavy Mortar)
+ * - Instanced plasma projectile trails, ski snow-sparks, jet/Downjet exhaust, alpine wind particles
+ * - WebGL2 MSAA RenderTarget + 3-pass Kawase Bloom + ACES Filmic + peripheral speedlines composite
  */
 export class BlueplateRenderer {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene: THREE.Scene;
   readonly camera: THREE.PerspectiveCamera;
+  readonly fallbackWebglMode: boolean;
 
-  private playerMeshes = new Map<number, PlayerVisual>();
+  private contextLost = false;
+  private vfx: VfxEngine;
+  private worldProps: AnimatedWorldProps;
+  private skyMat!: THREE.ShaderMaterial;
+  private terrainMat!: THREE.ShaderMaterial;
+
+  // Post-processing targets & passes (WebGL2 MSAA + 3-pass Kawase Bloom + ACES + Speedlines)
+  private sceneTarget: THREE.WebGLRenderTarget;
+  private bloomTargetA: THREE.WebGLRenderTarget;
+  private bloomTargetB: THREE.WebGLRenderTarget;
+  private bloomTargetC: THREE.WebGLRenderTarget;
+  private bloomScene = new THREE.Scene();
+  private postScene = new THREE.Scene();
+  private postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  private bloomExtractMat: THREE.ShaderMaterial;
+  private kawaseBlurMat: THREE.ShaderMaterial;
+  private compositeMat: THREE.ShaderMaterial;
+  private bloomQuad: THREE.Mesh;
+
+  private playerRigs = new Map<number, PlayerVisualRig>();
   private projMeshes = new Map<number, THREE.Group>();
   private droneMeshes = new Map<number, THREE.Group>();
   private flagMeshes: [THREE.Group, THREE.Group];
-  private explosions: ExplosionFx[] = [];
 
-  // First-person viewmodel attached to camera
-  private viewmodelGroup: THREE.Group;
-  private vmDisc: THREE.Mesh;
-  private vmBarrel: THREE.Mesh;
-  private vmBarrelMat: THREE.MeshStandardMaterial;
+  private viewmodel: ViewmodelRig;
   private vmRecoil = 0;
+  private muzzleFlashTimer = 0;
+  private trailEmitAccum = 0;
+  private currentFov = 92;
+  private cameraRoll = 0;
+  private downjetTint = 0;
+  private elapsedSec = 0;
 
   thirdPerson = false;
   reducedMotion = false;
-  private currentFov = 92;
 
   constructor(canvas: HTMLCanvasElement, map: MapDefinition) {
     this.reducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
-    this.renderer = new THREE.WebGLRenderer({
-      canvas,
-      antialias: true,
-      powerPreference: 'high-performance',
+    const created = createResilientWebGLRenderer(canvas);
+    this.renderer = created.renderer;
+    this.fallbackWebglMode = created.fallbackMode;
+
+    const pr = Math.min(window.devicePixelRatio || 1, 2);
+    this.renderer.setPixelRatio(pr);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.NoToneMapping; // Handled cleanly in ACES composite pass
+
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    this.renderer.setSize(w, h, false);
+
+    const pxW = Math.max(1, Math.floor(w * pr));
+    const pxH = Math.max(1, Math.floor(h * pr));
+    const msaaSamples = !this.fallbackWebglMode && this.renderer.capabilities.isWebGL2 ? 4 : 0;
+
+    this.sceneTarget = new THREE.WebGLRenderTarget(pxW, pxH, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      type: THREE.UnsignedByteType,
+      samples: msaaSamples,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.renderer.setSize(window.innerWidth, window.innerHeight, false);
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
+
+    const bloomOpts: THREE.RenderTargetOptions = {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      type: THREE.UnsignedByteType,
+      samples: 0,
+      depthBuffer: false,
+      stencilBuffer: false,
+    };
+    this.bloomTargetA = new THREE.WebGLRenderTarget(
+      Math.max(1, Math.floor(pxW / 4)),
+      Math.max(1, Math.floor(pxH / 4)),
+      bloomOpts,
+    );
+    this.bloomTargetB = new THREE.WebGLRenderTarget(
+      Math.max(1, Math.floor(pxW / 8)),
+      Math.max(1, Math.floor(pxH / 8)),
+      bloomOpts,
+    );
+    this.bloomTargetC = new THREE.WebGLRenderTarget(
+      Math.max(1, Math.floor(pxW / 4)),
+      Math.max(1, Math.floor(pxH / 4)),
+      bloomOpts,
+    );
+
+    const quadGeo = new THREE.PlaneGeometry(2, 2);
+    this.bloomExtractMat = createBloomExtractMaterial();
+    this.kawaseBlurMat = createKawaseBlurMaterial();
+    this.bloomQuad = new THREE.Mesh(quadGeo, this.bloomExtractMat);
+    this.bloomScene.add(this.bloomQuad);
+
+    this.compositeMat = createCompositeMaterial();
+    this.compositeMat.uniforms.uReducedMotion.value = this.reducedMotion ? 1.0 : 0.0;
+    this.postScene.add(new THREE.Mesh(quadGeo, this.compositeMat));
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x9bcce8);
-    this.scene.fog = new THREE.FogExp2(0x9bcce8, 0.00095);
+    this.scene.background = ALPINE_FOG_COLOR.clone();
+    this.scene.fog = new THREE.FogExp2(ALPINE_FOG_COLOR.getHex(), ALPINE_FOG_DENSITY);
 
-    this.camera = new THREE.PerspectiveCamera(
-      92,
-      window.innerWidth / window.innerHeight,
-      0.25,
-      1600,
-    );
+    this.camera = new THREE.PerspectiveCamera(92, w / h, 0.08, 2200);
     this.scene.add(this.camera);
 
     this.setupLightingAndSky();
     this.buildTerrain(map);
-    this.buildStructures(map);
+    this.worldProps = buildKatabaticWorldProps(this.scene, map);
+    this.vfx = new VfxEngine(this.scene);
+
     this.flagMeshes = [this.buildFlagMesh(0), this.buildFlagMesh(1)];
     this.scene.add(this.flagMeshes[0], this.flagMeshes[1]);
 
-    // First-person Spinfusor viewmodel
-    const vm = this.buildViewmodel();
-    this.viewmodelGroup = vm.group;
-    this.vmDisc = vm.disc;
-    this.vmBarrel = vm.barrel;
-    this.vmBarrelMat = vm.barrelMat;
-    this.camera.add(this.viewmodelGroup);
+    // First-person sculpted weapon viewmodels attached cleanly clear of bottom-right HUD
+    this.viewmodel = buildViewmodelRig();
+    this.viewmodel.root.position.set(0.4, -0.2, -0.58);
+    this.camera.add(this.viewmodel.root);
+
+    canvas.addEventListener('webglcontextlost', (ev) => {
+      ev.preventDefault();
+      this.contextLost = true;
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      this.contextLost = false;
+      this.resize();
+    });
 
     window.addEventListener('resize', () => this.resize());
   }
@@ -107,66 +209,40 @@ export class BlueplateRenderer {
   resize(): void {
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
+    const pr = Math.min(window.devicePixelRatio || 1, 2);
+    const pxW = Math.max(1, Math.floor(w * pr));
+    const pxH = Math.max(1, Math.floor(h * pr));
+
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+
+    this.sceneTarget.setSize(pxW, pxH);
+    this.bloomTargetA.setSize(Math.max(1, Math.floor(pxW / 4)), Math.max(1, Math.floor(pxH / 4)));
+    this.bloomTargetB.setSize(Math.max(1, Math.floor(pxW / 8)), Math.max(1, Math.floor(pxH / 8)));
+    this.bloomTargetC.setSize(Math.max(1, Math.floor(pxW / 4)), Math.max(1, Math.floor(pxH / 4)));
   }
 
   private setupLightingAndSky(): void {
-    const hemi = new THREE.HemisphereLight(0xdbf0ff, 0x3b5878, 1.35);
+    const hemi = new THREE.HemisphereLight(0xdcf1ff, 0x345276, 1.3);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xfff9ec, 1.85);
-    sun.position.set(220, 340, 160);
+    const sun = new THREE.DirectionalLight(0xfff7e6, 1.85);
+    sun.position.set(240, 320, 170);
     this.scene.add(sun);
 
-    const rim = new THREE.DirectionalLight(0x52dcff, 0.75);
-    rim.position.set(-240, 140, -260);
+    const rim = new THREE.DirectionalLight(0x4de6ff, 0.7);
+    rim.position.set(-240, 160, -260);
     this.scene.add(rim);
 
-    // Crisp sunlit alpine Katabatic sky dome with bright horizon & solar glow
-    const skyGeo = new THREE.SphereGeometry(1350, 32, 20);
-    const skyMat = new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      depthWrite: false,
-      uniforms: {
-        uTop: { value: new THREE.Color(0x16447c) },
-        uMid: { value: new THREE.Color(0x478ec9) },
-        uHorizon: { value: new THREE.Color(0xc2e5fb) },
-        uSunDir: { value: new THREE.Vector3(0.45, 0.65, 0.35).normalize() },
-      },
-      vertexShader: `
-        varying vec3 vWorldDir;
-        void main() {
-          vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldDir = normalize(wp.xyz);
-          gl_Position = projectionMatrix * viewMatrix * wp;
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 uTop;
-        uniform vec3 uMid;
-        uniform vec3 uHorizon;
-        uniform vec3 uSunDir;
-        varying vec3 vWorldDir;
-        void main() {
-          vec3 d = normalize(vWorldDir);
-          float h = clamp(d.y, 0.0, 1.0);
-          vec3 col = mix(uHorizon, uMid, smoothstep(0.0, 0.32, h));
-          col = mix(col, uTop, smoothstep(0.28, 0.88, h));
-          float sunDot = max(dot(d, uSunDir), 0.0);
-          col += vec3(1.0, 0.94, 0.78) * pow(sunDot, 42.0) * 0.95;
-          col += vec3(0.4, 0.82, 1.0) * pow(sunDot, 6.0) * 0.2;
-          gl_FragColor = vec4(col, 1.0);
-        }
-      `,
-    });
-    this.scene.add(new THREE.Mesh(skyGeo, skyMat));
+    const skyGeo = new THREE.SphereGeometry(1850, 36, 22);
+    this.skyMat = createAlpineSkyMaterial();
+    this.scene.add(new THREE.Mesh(skyGeo, this.skyMat));
   }
 
   private buildTerrain(map: MapDefinition): void {
     const size = map.halfExtent * 2;
-    const segs = 180;
+    const segs = 200;
     const geo = new THREE.PlaneGeometry(size, size, segs, segs);
     geo.rotateX(-Math.PI / 2);
 
@@ -175,8 +251,7 @@ export class BlueplateRenderer {
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i);
       const z = pos.getZ(i);
-      const y = map.heightAt(x, z);
-      pos.setY(i, y);
+      pos.setY(i, map.heightAt(x, z));
       const n = map.normalAt(x, z);
       normals[i * 3] = n.x;
       normals[i * 3 + 1] = n.y;
@@ -184,330 +259,98 @@ export class BlueplateRenderer {
     }
     geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
 
-    // Custom stylized Katabatic alpine ski-bowl shader:
-    // Crisp snow bowls, dark slate rock cliffs, subtle glowing elevation contours & speed-grid lines!
-    const mat = new THREE.ShaderMaterial({
-      uniforms: {
-        uSunDir: { value: new THREE.Vector3(0.45, 0.72, 0.35).normalize() },
-        uFogColor: { value: new THREE.Color(0x9bcce8) },
-        uFogDensity: { value: 0.00095 },
-      },
-      vertexShader: `
-        varying vec3 vWorldPos;
-        varying vec3 vNormal;
-        void main() {
-          vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldPos = wp.xyz;
-          vNormal = normalize(mat3(modelMatrix) * normal);
-          gl_Position = projectionMatrix * viewMatrix * wp;
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 uSunDir;
-        uniform vec3 uFogColor;
-        uniform float uFogDensity;
-        varying vec3 vWorldPos;
-        varying vec3 vNormal;
-
-        void main() {
-          vec3 n = normalize(vNormal);
-          float slope = 1.0 - clamp(n.y, 0.0, 1.0);
-          float h = vWorldPos.y;
-
-          // Bright sunlit alpine snow + glacier blue bowls + weathered slate ridges
-          vec3 valleyIce = vec3(0.66, 0.83, 0.94);
-          vec3 brightSnow = vec3(0.92, 0.96, 1.0);
-          vec3 rockCol = vec3(0.32, 0.42, 0.56);
-
-          vec3 baseCol = mix(valleyIce, brightSnow, smoothstep(8.0, 56.0, h));
-          baseCol = mix(baseCol, rockCol, smoothstep(0.18, 0.42, slope));
-
-          // Subtle team-side territory tint near bases (+Z cyan, -Z crimson)
-          float dsZone = smoothstep(230.0, 340.0, vWorldPos.z) * (1.0 - smoothstep(40.0, 140.0, abs(vWorldPos.x)));
-          float beZone = smoothstep(230.0, 340.0, -vWorldPos.z) * (1.0 - smoothstep(40.0, 140.0, abs(vWorldPos.x)));
-          baseCol = mix(baseCol, vec3(0.18, 0.78, 0.98), dsZone * 0.24);
-          baseCol = mix(baseCol, vec3(0.95, 0.28, 0.42), beZone * 0.24);
-
-          // Crisp topographic elevation contour lines (every 10m) so ski bowls read effortlessly!
-          float contourPhase = abs(fract(h / 10.0 + 0.5) - 0.5);
-          float contourLine = 1.0 - smoothstep(0.0, 0.04, contourPhase);
-          baseCol = mix(baseCol, vec3(0.16, 0.72, 0.96), contourLine * 0.18);
-
-          // Subtle 40m world-space ski speed grid
-          vec2 g = abs(fract(vWorldPos.xz / 40.0 + 0.5) - 0.5);
-          float gridLine = 1.0 - smoothstep(0.0, 0.02, min(g.x, g.y));
-          baseCol = mix(baseCol, vec3(0.45, 0.78, 0.96), gridLine * 0.11);
-
-          // Crisp sunlit directional + cool sky-ambient shading
-          float ndl = dot(n, uSunDir);
-          float cel = mix(0.62, 1.12, smoothstep(-0.2, 0.65, ndl));
-          vec3 lit = baseCol * cel + vec3(0.1, 0.16, 0.24) * (1.0 - clamp(ndl, 0.0, 1.0));
-
-          // Exponential distance fog matching scene fog
-          float dist = length(cameraPosition - vWorldPos);
-          float fogFactor = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
-          vec3 finalCol = mix(lit, uFogColor, clamp(fogFactor, 0.0, 1.0));
-
-          gl_FragColor = vec4(finalCol, 1.0);
-        }
-      `,
-    });
-
-    const mesh = new THREE.Mesh(geo, mat);
-    this.scene.add(mesh);
-  }
-
-  private buildStructures(map: MapDefinition): void {
-    for (const s of map.structures) {
-      const w = s.maxX - s.minX;
-      const h = s.maxY - s.minY;
-      const d = s.maxZ - s.minZ;
-      const geo = new THREE.BoxGeometry(w, h, d);
-      const mat = new THREE.MeshStandardMaterial({
-        color: s.colorHex,
-        roughness: 0.48,
-        metalness: 0.45,
-      });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set((s.minX + s.maxX) * 0.5, (s.minY + s.maxY) * 0.5, (s.minZ + s.maxZ) * 0.5);
-      this.scene.add(mesh);
-
-      if (s.accentHex) {
-        const trimGeo = new THREE.BoxGeometry(w + 0.3, 0.65, d + 0.3);
-        const trimMat = new THREE.MeshBasicMaterial({ color: s.accentHex });
-        const trim = new THREE.Mesh(trimGeo, trimMat);
-        trim.position.set((s.minX + s.maxX) * 0.5, s.maxY - 0.5, (s.minZ + s.maxZ) * 0.5);
-        this.scene.add(trim);
-      }
-    }
+    this.terrainMat = createAlpineTerrainMaterial();
+    this.scene.add(new THREE.Mesh(geo, this.terrainMat));
   }
 
   private buildFlagMesh(team: TeamId): THREE.Group {
     const g = new THREE.Group();
-    const color = team === 0 ? 0x00e5ff : 0xff3b5c;
+    const color = team === 0 ? 0x26ecff : 0xff365d;
 
-    const pole = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.12, 0.14, 6.2, 8),
-      new THREE.MeshStandardMaterial({ color: 0xd9e8f5, metalness: 0.7, roughness: 0.25 }),
-    );
-    pole.position.y = 3.1;
+    const poleMat = createFacetAlloyMaterial({
+      color: 0xcfe4f5,
+      metallic: 0.65,
+      specStrength: 0.7,
+    });
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 6.8, 8), poleMat);
+    pole.position.y = 3.4;
     g.add(pole);
 
+    const finial = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.45, 0),
+      new THREE.MeshBasicMaterial({ color }),
+    );
+    finial.position.y = 7.1;
+    g.add(finial);
+
     const pennant = new THREE.Mesh(
-      new THREE.PlaneGeometry(3.2, 1.75),
+      new THREE.PlaneGeometry(3.6, 1.9),
       new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide }),
     );
-    pennant.position.set(1.6, 5.1, 0);
+    pennant.position.set(1.85, 5.5, 0);
     g.add(pennant);
 
-    // Tall translucent vertical beacon so cappers can spot flags from 400m across the valley!
+    // Tall crisp energy beacon column so flag location reads across 500m of valley
     const beacon = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.32, 0.32, 58, 8, 1, true),
+      new THREE.CylinderGeometry(0.28, 0.52, 74, 8, 1, true),
       new THREE.MeshBasicMaterial({
         color,
         transparent: true,
-        opacity: 0.18,
+        opacity: 0.22,
         side: THREE.DoubleSide,
         depthWrite: false,
+        blending: THREE.AdditiveBlending,
       }),
     );
-    beacon.position.y = 29;
+    beacon.position.y = 37;
     g.add(beacon);
     return g;
-  }
-
-  private buildViewmodel(): {
-    group: THREE.Group;
-    disc: THREE.Mesh;
-    barrel: THREE.Mesh;
-    barrelMat: THREE.MeshStandardMaterial;
-  } {
-    const group = new THREE.Group();
-    group.position.set(0.46, -0.26, -0.68);
-    group.rotation.y = 0.08;
-
-    const barrelMat = new THREE.MeshStandardMaterial({
-      color: 0x6e88a6,
-      emissive: 0x102033,
-      metalness: 0.28,
-      roughness: 0.4,
-    });
-    const darkTrim = new THREE.MeshStandardMaterial({
-      color: 0x2a3b4e,
-      emissive: 0x0a1420,
-      metalness: 0.3,
-      roughness: 0.45,
-    });
-
-    // Sleek open-breech twin-fork Spinfusor silhouette so the glowing spinning disc shines!
-    const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.11, 0.36), barrelMat);
-    barrel.position.set(0, -0.02, 0.14);
-    group.add(barrel);
-
-    const forkL = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.085, 0.42), barrelMat);
-    forkL.position.set(-0.09, 0.0, -0.18);
-    const forkR = forkL.clone();
-    forkR.position.x = 0.09;
-    group.add(forkL, forkR);
-
-    const shroud = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.04, 0.26), darkTrim);
-    shroud.position.set(0, -0.06, -0.06);
-    group.add(shroud);
-
-    // Glowing plasma rails along the forks
-    const railMat = new THREE.MeshBasicMaterial({ color: 0x38e8ff });
-    const railL = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.022, 0.42), railMat);
-    railL.position.set(-0.105, 0.03, -0.18);
-    const railR = railL.clone();
-    railR.position.x = 0.105;
-    group.add(railL, railR);
-
-    // Iconic luminous spinning Spinfusor disc hovering openly between the twin forks!
-    const disc = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.095, 0.095, 0.022, 20),
-      new THREE.MeshBasicMaterial({ color: 0x6cfaff }),
-    );
-    disc.position.set(0, 0.012, -0.18);
-    group.add(disc);
-
-    return { group, disc, barrel, barrelMat };
-  }
-
-  private createPlayerVisual(p: PlayerState): PlayerVisual {
-    const g = new THREE.Group();
-    const teamColor = p.team === 0 ? 0x00d9ff : 0xff3b5c;
-    const scale = p.armorClass === 'heavy' ? 1.24 : p.armorClass === 'medium' ? 1.06 : 0.92;
-
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color: p.team === 0 ? 0x1e3c5c : 0x57202e,
-      metalness: 0.5,
-      roughness: 0.35,
-    });
-    const trimMat = new THREE.MeshBasicMaterial({ color: teamColor });
-
-    // Torso armor
-    const torso = new THREE.Mesh(
-      new THREE.BoxGeometry(0.95 * scale, 1.05 * scale, 0.62 * scale),
-      bodyMat,
-    );
-    torso.position.y = 1.25 * scale;
-    g.add(torso);
-
-    // Shoulder pauldrons
-    const shoulder = new THREE.Mesh(
-      new THREE.BoxGeometry(1.32 * scale, 0.34 * scale, 0.68 * scale),
-      trimMat,
-    );
-    shoulder.position.y = 1.62 * scale;
-    g.add(shoulder);
-
-    // Helmet + glowing visor
-    const head = new THREE.Mesh(
-      new THREE.BoxGeometry(0.52 * scale, 0.48 * scale, 0.56 * scale),
-      bodyMat,
-    );
-    head.position.y = 1.98 * scale;
-    g.add(head);
-    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.46 * scale, 0.18 * scale, 0.08), trimMat);
-    visor.position.set(0, 1.98 * scale, -0.28 * scale);
-    g.add(visor);
-
-    // Jetpack unit on back
-    const pack = new THREE.Mesh(
-      new THREE.BoxGeometry(0.62 * scale, 0.72 * scale, 0.34 * scale),
-      bodyMat,
-    );
-    pack.position.set(0, 1.32 * scale, 0.42 * scale);
-    g.add(pack);
-
-    // Legs & glowing hover-ski boots!
-    const legGeo = new THREE.BoxGeometry(0.32 * scale, 0.8 * scale, 0.38 * scale);
-    const legL = new THREE.Mesh(legGeo, bodyMat);
-    legL.position.set(-0.26 * scale, 0.44 * scale, 0);
-    const legR = legL.clone();
-    legR.position.x = 0.26 * scale;
-    g.add(legL, legR);
-
-    const skiGlowMat = new THREE.MeshBasicMaterial({ color: 0x55f6ff });
-    const skiGeo = new THREE.BoxGeometry(0.36 * scale, 0.12, 0.62 * scale);
-    const skiGlowL = new THREE.Mesh(skiGeo, skiGlowMat);
-    skiGlowL.position.set(-0.26 * scale, 0.08, -0.05);
-    const skiGlowR = skiGlowL.clone();
-    skiGlowR.position.x = 0.26 * scale;
-    g.add(skiGlowL, skiGlowR);
-
-    // Jetpack flame plume (points down from back pack)
-    const jetFlame = new THREE.Mesh(
-      new THREE.ConeGeometry(0.28 * scale, 1.6, 8),
-      new THREE.MeshBasicMaterial({ color: 0x4df0ff, transparent: true, opacity: 0.85 }),
-    );
-    jetFlame.rotation.x = Math.PI;
-    jetFlame.position.set(0, 0.4, 0.45 * scale);
-    jetFlame.visible = false;
-    g.add(jetFlame);
-
-    // Downjet thruster flare (points UP from shoulders/pack when slamming down!)
-    const downjetFlame = new THREE.Mesh(
-      new THREE.ConeGeometry(0.34 * scale, 1.45, 8),
-      new THREE.MeshBasicMaterial({ color: 0xffaa2b, transparent: true, opacity: 0.88 }),
-    );
-    downjetFlame.position.set(0, 2.35 * scale, 0.32 * scale);
-    downjetFlame.visible = false;
-    g.add(downjetFlame);
-
-    // Energy Shield bubble
-    const shieldShell = new THREE.Mesh(
-      new THREE.SphereGeometry(1.38 * scale, 14, 12),
-      new THREE.MeshBasicMaterial({
-        color: 0x38e8ff,
-        wireframe: true,
-        transparent: true,
-        opacity: 0.38,
-      }),
-    );
-    shieldShell.position.y = 1.2 * scale;
-    shieldShell.visible = false;
-    g.add(shieldShell);
-
-    this.scene.add(g);
-    return {
-      group: g,
-      bodyMat,
-      jetFlame,
-      downjetFlame,
-      shieldShell,
-      skiGlowL,
-      skiGlowR,
-      armorClass: p.armorClass,
-    };
   }
 
   private createProjectileMesh(proj: ProjectileState): THREE.Group {
     const g = new THREE.Group();
     if (proj.discShape) {
       const disc = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.52, 0.52, 0.12, 16),
+        new THREE.CylinderGeometry(0.58, 0.58, 0.12, 18),
         new THREE.MeshBasicMaterial({ color: proj.colorHex }),
       );
       const core = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.26, 0.26, 0.16, 12),
+        new THREE.CylinderGeometry(0.3, 0.3, 0.17, 14),
         new THREE.MeshBasicMaterial({ color: 0xffffff }),
       );
-      g.add(disc, core);
+      const halo = new THREE.Mesh(
+        new THREE.TorusGeometry(0.68, 0.08, 6, 18),
+        new THREE.MeshBasicMaterial({
+          color: proj.colorHex,
+          transparent: true,
+          opacity: 0.72,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        }),
+      );
+      halo.rotation.x = Math.PI / 2;
+      g.add(disc, core, halo);
     } else if (proj.weaponId === 'chaingun' || proj.weaponId === 'bxt_sniper') {
       const bolt = new THREE.Mesh(
-        new THREE.BoxGeometry(0.14, 0.14, proj.weaponId === 'bxt_sniper' ? 3.2 : 1.4),
+        new THREE.BoxGeometry(0.16, 0.16, proj.weaponId === 'bxt_sniper' ? 3.8 : 1.7),
         new THREE.MeshBasicMaterial({ color: proj.colorHex }),
       );
-      g.add(bolt);
+      const core = new THREE.Mesh(
+        new THREE.BoxGeometry(0.08, 0.08, proj.weaponId === 'bxt_sniper' ? 3.9 : 1.8),
+        new THREE.MeshBasicMaterial({ color: 0xffffff }),
+      );
+      g.add(bolt, core);
     } else {
-      // Mortar / Bolt / Nitron / Frag glowing orb
-      const r = proj.weaponId === 'fusion_mortar' ? 0.55 : 0.36;
+      const r = proj.weaponId === 'fusion_mortar' ? 0.62 : 0.4;
       const orb = new THREE.Mesh(
-        new THREE.SphereGeometry(r, 12, 10),
+        new THREE.IcosahedronGeometry(r, 1),
         new THREE.MeshBasicMaterial({ color: proj.colorHex }),
       );
-      g.add(orb);
+      const inner = new THREE.Mesh(
+        new THREE.IcosahedronGeometry(r * 0.55, 0),
+        new THREE.MeshBasicMaterial({ color: 0xffffff }),
+      );
+      g.add(orb, inner);
     }
     this.scene.add(g);
     return g;
@@ -515,19 +358,16 @@ export class BlueplateRenderer {
 
   private createDroneMesh(dr: TargetDrone): THREE.Group {
     const g = new THREE.Group();
-    const core = new THREE.Mesh(
-      new THREE.OctahedronGeometry(dr.radius * 0.72, 1),
-      new THREE.MeshStandardMaterial({
-        color: 0xff6b35,
-        emissive: 0xff4518,
-        emissiveIntensity: 0.45,
-        roughness: 0.25,
-        metalness: 0.6,
-      }),
-    );
+    const coreMat = createFacetAlloyMaterial({
+      color: 0xff6229,
+      emissive: 0x6b1804,
+      metallic: 0.5,
+      specStrength: 0.75,
+    });
+    const core = new THREE.Mesh(new THREE.OctahedronGeometry(dr.radius * 0.74, 1), coreMat);
     const ring = new THREE.Mesh(
-      new THREE.TorusGeometry(dr.radius * 0.96, 0.16, 8, 20),
-      new THREE.MeshBasicMaterial({ color: 0xffe066 }),
+      new THREE.TorusGeometry(dr.radius * 1.0, 0.18, 8, 22),
+      new THREE.MeshBasicMaterial({ color: 0xffe46b }),
     );
     ring.rotation.x = Math.PI / 2;
     g.add(core, ring);
@@ -536,126 +376,215 @@ export class BlueplateRenderer {
   }
 
   ingestEvents(events: readonly SimEvent[], humanId: number): void {
+    this.vfx.ingestEvents(events);
     for (const ev of events) {
       if (ev.type === 'weapon_fire' && ev.actorId === humanId) {
         this.vmRecoil = 1.0;
-      } else if (ev.type === 'explosion' && ev.pos) {
-        const col = ev.colorHex ?? 0x4df0ff;
-        const sphere = new THREE.Mesh(
-          new THREE.SphereGeometry(1, 14, 12),
-          new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.78 }),
-        );
-        sphere.position.set(ev.pos.x, ev.pos.y, ev.pos.z);
-
-        const ring = new THREE.Mesh(
-          new THREE.RingGeometry(0.75, 1.0, 24),
-          new THREE.MeshBasicMaterial({
-            color: 0xffffff,
-            side: THREE.DoubleSide,
-            transparent: true,
-            opacity: 0.85,
-          }),
-        );
-        ring.position.set(ev.pos.x, ev.pos.y, ev.pos.z);
-        ring.rotation.x = -Math.PI / 2;
-
-        this.scene.add(sphere, ring);
-        this.explosions.push({
-          mesh: sphere,
-          ring,
-          age: 0,
-          maxAge: 0.36,
-          maxRadius: ev.radius ?? 9,
-        });
+        this.muzzleFlashTimer = 0.065;
+        if (ev.weaponId && ev.weaponId in WEAPONS) {
+          const spec = WEAPONS[ev.weaponId as WeaponId];
+          this.viewmodel.muzzleLight.color.setHex(spec.colorHex);
+          (this.viewmodel.muzzleFlash.material as THREE.MeshBasicMaterial).color.setHex(
+            spec.colorHex,
+          );
+        }
       }
     }
   }
 
+  private runBloomAndComposite(speedKmh: number, downjetting: boolean): void {
+    const prevAutoClear = this.renderer.autoClear;
+    this.renderer.autoClear = false;
+    this.renderer.setScissorTest(false);
+
+    // Pass 1: Extract glowing highlights (sceneTarget -> bloomTargetA @ 1/4 res)
+    this.bloomExtractMat.uniforms.tDiffuse.value = this.sceneTarget.texture;
+    this.bloomQuad.material = this.bloomExtractMat;
+    this.renderer.setRenderTarget(this.bloomTargetA);
+    this.renderer.render(this.bloomScene, this.postCamera);
+
+    // Pass 2: Kawase blur downsample (bloomTargetA -> bloomTargetB @ 1/8 res)
+    this.kawaseBlurMat.uniforms.tDiffuse.value = this.bloomTargetA.texture;
+    this.kawaseBlurMat.uniforms.uTexelSize.value.set(
+      1 / Math.max(1, this.bloomTargetA.width),
+      1 / Math.max(1, this.bloomTargetA.height),
+    );
+    this.kawaseBlurMat.uniforms.uOffset.value = 1.5;
+    this.bloomQuad.material = this.kawaseBlurMat;
+    this.renderer.setRenderTarget(this.bloomTargetB);
+    this.renderer.render(this.bloomScene, this.postCamera);
+
+    // Pass 3: Kawase blur upsample (bloomTargetB -> bloomTargetC @ 1/4 res)
+    this.kawaseBlurMat.uniforms.tDiffuse.value = this.bloomTargetB.texture;
+    this.kawaseBlurMat.uniforms.uTexelSize.value.set(
+      1 / Math.max(1, this.bloomTargetB.width),
+      1 / Math.max(1, this.bloomTargetB.height),
+    );
+    this.kawaseBlurMat.uniforms.uOffset.value = 2.5;
+    this.bloomQuad.material = this.kawaseBlurMat;
+    this.renderer.setRenderTarget(this.bloomTargetC);
+    this.renderer.render(this.bloomScene, this.postCamera);
+
+    // Final screen composite: Scene + Bloom + Speedlines + ACES Filmic
+    const u = this.compositeMat.uniforms;
+    u.tScene.value = this.sceneTarget.texture;
+    u.tBloom.value = this.bloomTargetC.texture;
+    u.uSpeedIntensity.value = clamp((speedKmh - 140) / 140, 0, 1);
+    u.uTime.value = this.elapsedSec;
+    u.uDownjetTint.value = downjetting ? Math.max(this.downjetTint, 0.65) : this.downjetTint;
+
+    this.renderer.setRenderTarget(null);
+    this.renderer.render(this.postScene, this.postCamera);
+    this.renderer.autoClear = prevAutoClear;
+  }
+
   render(world: GameWorld, dt: number): void {
+    if (this.contextLost) return;
+    this.elapsedSec += dt;
+    this.skyMat.uniforms.uTime.value = this.elapsedSec;
+    this.terrainMat.uniforms.uTime.value = this.elapsedSec;
+
+    // Animate architectural props (rotating base radar dishes & glowing slalom/pedestal holo rings)
+    for (let i = 0; i < this.worldProps.radarDishes.length; i++) {
+      this.worldProps.radarDishes[i].rotation.y += dt * (0.55 + (i % 2) * 0.25);
+    }
+    for (let i = 0; i < this.worldProps.holoRings.length; i++) {
+      this.worldProps.holoRings[i].rotation.y += dt * 1.15;
+    }
+
     const human = world.getHuman();
     const armor = ARMOR_CLASSES[human.armorClass];
     const speedKmh = len3(human.vel.x, human.vel.y, human.vel.z) * MS_TO_KMH;
+    this.downjetTint += ((human.downjetting ? 1 : 0) - this.downjetTint) * Math.min(1, dt * 8);
 
-    // 1. Dynamic speed-reactive FOV (respects prefers-reduced-motion)
-    const targetFov = this.reducedMotion ? 92 : 90 + clamp((speedKmh - 60) / 14, 0, 18);
+    // 1. Speed-reactive FOV (respects prefers-reduced-motion)
+    const targetFov = this.reducedMotion ? 92 : 90 + clamp((speedKmh - 55) / 12.5, 0, 20);
     this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 8);
     if (Math.abs(this.camera.fov - this.currentFov) > 0.05) {
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();
     }
 
-    // 2. Position Camera (1st-person or 3rd-person jet-skating view!)
+    // 2. Camera positioning + subtle ski-carving roll bank
     const eyeX = human.pos.x;
     const eyeY = human.pos.y + armor.eyeHeight;
     const eyeZ = human.pos.z;
 
     if (this.thirdPerson || !human.alive) {
       const look = forwardFromYawPitch(human.yaw, human.pitch);
-      const camDist = human.alive ? 6.2 : 10.5;
+      const camDist = human.alive ? 6.6 : 11.0;
       const cx = eyeX - look.x * camDist;
       const cz = eyeZ - look.z * camDist;
-      const minGround = world.map.heightAt(cx, cz) + 1.2;
-      const cy = Math.max(minGround, eyeY + 1.4 - look.y * camDist);
+      const minGround = world.map.heightAt(cx, cz) + 1.3;
+      const cy = Math.max(minGround, eyeY + 1.5 - look.y * camDist);
       this.camera.position.set(cx, cy, cz);
-      this.camera.lookAt(eyeX + look.x * 16, eyeY + look.y * 16, eyeZ + look.z * 16);
-      this.viewmodelGroup.visible = false;
+      this.camera.lookAt(eyeX + look.x * 18, eyeY + look.y * 18, eyeZ + look.z * 18);
+      this.viewmodel.root.visible = false;
     } else {
+      const basis = horizontalBasis(human.yaw);
+      const latSpeed = human.vel.x * basis.rightX + human.vel.z * basis.rightZ;
+      const targetRoll =
+        this.reducedMotion || !human.skiing ? 0 : clamp(-latSpeed * 0.0016, -0.075, 0.075);
+      this.cameraRoll += (targetRoll - this.cameraRoll) * Math.min(1, dt * 7);
+
       this.camera.position.set(eyeX, eyeY, eyeZ);
       this.camera.rotation.order = 'YXZ';
       this.camera.rotation.y = human.yaw;
       this.camera.rotation.x = human.pitch;
-      this.camera.rotation.z = 0;
+      this.camera.rotation.z = this.cameraRoll;
 
-      // Animate 1st-person Spinfusor viewmodel
-      this.viewmodelGroup.visible = true;
-      const activeSpec = WEAPONS[human.weapons[human.activeSlot]];
-      this.vmDisc.visible = activeSpec.discShape;
-      this.vmDisc.rotation.y += dt * 14;
-      (this.vmDisc.material as THREE.MeshBasicMaterial).color.setHex(activeSpec.colorHex);
-      this.vmBarrelMat.color.setHex(activeSpec.discShape ? 0x6e88a6 : 0x80728f);
-      this.vmRecoil = Math.max(0, this.vmRecoil - dt * 5.2);
-      const bob = human.grounded && !human.skiing ? Math.sin(world.timeSec * 10) * 0.012 : 0;
-      this.viewmodelGroup.position.set(0.46, -0.26 + bob, -0.68 + this.vmRecoil * 0.14);
-      this.vmBarrel.rotation.x = this.vmRecoil * 0.12;
+      // Animate sculpted first-person weapon viewmodel
+      this.viewmodel.root.visible = true;
+      const activeId = human.weapons[human.activeSlot];
+      const activeSpec = WEAPONS[activeId];
+      syncViewmodelWeaponStyle(
+        this.viewmodel,
+        activeId,
+        activeSpec.colorHex,
+        human.fireCooldown > 0.14 && activeSpec.discShape,
+      );
+
+      this.viewmodel.spinDisc.rotation.y += dt * 16;
+      this.viewmodel.spinDiscHalo.rotation.z -= dt * 8;
+      if (activeId === 'chaingun' && human.fireCooldown > 0) {
+        this.viewmodel.chainBarrels.rotation.z += dt * 32;
+      }
+
+      this.vmRecoil = Math.max(0, this.vmRecoil - dt * 5.6);
+      this.muzzleFlashTimer = Math.max(0, this.muzzleFlashTimer - dt);
+      this.viewmodel.muzzleFlash.visible = this.muzzleFlashTimer > 0;
+      if (this.muzzleFlashTimer > 0) {
+        const s = 0.7 + (this.muzzleFlashTimer / 0.065) * 0.9;
+        this.viewmodel.muzzleFlash.scale.setScalar(s);
+        this.viewmodel.muzzleFlash.rotation.z += dt * 30;
+        this.viewmodel.muzzleLight.intensity = (this.muzzleFlashTimer / 0.065) * 3.8;
+      } else {
+        this.viewmodel.muzzleLight.intensity = 0;
+      }
+
+      const bob = human.grounded && !human.skiing ? Math.sin(world.timeSec * 10) * 0.011 : 0;
+      const swayX = clamp(-latSpeed * 0.0012, -0.032, 0.032);
+      const swayY = clamp(-human.vel.y * 0.0014, -0.028, 0.028);
+      this.viewmodel.root.position.set(
+        0.38 + swayX,
+        -0.18 + bob + swayY,
+        -0.46 + this.vmRecoil * 0.06,
+      );
+      this.viewmodel.root.rotation.set(
+        0.05 + this.vmRecoil * 0.11,
+        0.14,
+        -0.12 - this.cameraRoll * 0.5,
+      );
     }
 
-    // 3. Sync Player Meshes
+    // 3. Sync Sculpted Exo-Suit Player Rigs + 3D IFF Chevrons
     const activePlayerIds = new Set<number>();
     for (const p of world.players) {
       activePlayerIds.add(p.id);
-      let vis = this.playerMeshes.get(p.id);
-      if (!vis || vis.armorClass !== p.armorClass) {
-        if (vis) this.scene.remove(vis.group);
-        vis = this.createPlayerVisual(p);
-        this.playerMeshes.set(p.id, vis);
+      let rig = this.playerRigs.get(p.id);
+      if (!rig || rig.armorClass !== p.armorClass) {
+        if (rig) this.scene.remove(rig.group);
+        rig = buildPlayerVisualRig(p);
+        this.scene.add(rig.group);
+        this.playerRigs.set(p.id, rig);
       }
 
       const showMesh = p.alive && (!p.isHuman || this.thirdPerson);
-      vis.group.visible = showMesh;
+      rig.group.visible = showMesh;
       if (showMesh) {
-        vis.group.position.set(p.pos.x, p.pos.y, p.pos.z);
-        vis.group.rotation.y = p.yaw;
-        vis.jetFlame.visible = p.jetting;
-        vis.downjetFlame.visible = p.downjetting;
-        vis.shieldShell.visible = p.shieldActive;
-        vis.skiGlowL.visible = p.skiing;
-        vis.skiGlowR.visible = p.skiing;
+        rig.group.position.set(p.pos.x, p.pos.y, p.pos.z);
+        rig.group.rotation.y = p.yaw;
+        rig.jetFlame.visible = p.jetting;
+        rig.downjetFlame.visible = p.downjetting;
+        rig.shieldShell.visible = p.shieldActive;
+        rig.skiGlowL.visible = p.skiing;
+        rig.skiGlowR.visible = p.skiing;
+
         if (p.jetting) {
-          vis.jetFlame.scale.y = 0.8 + Math.sin(world.timeSec * 45 + p.id) * 0.25;
+          rig.jetFlame.scale.y = 0.8 + Math.sin(world.timeSec * 48 + p.id) * 0.25;
         }
         if (p.downjetting) {
-          vis.downjetFlame.scale.y = 0.85 + Math.cos(world.timeSec * 52 + p.id) * 0.25;
+          rig.downjetFlame.scale.y = 0.85 + Math.cos(world.timeSec * 52 + p.id) * 0.25;
+        }
+
+        // Hide self IFF nameplate in 3rd-person, scale distant bots so targets read cleanly across 300m
+        rig.iffSprite.visible = !p.isHuman;
+        if (!p.isHuman) {
+          updatePlayerIffIfNeeded(rig, p);
+          const dist = this.camera.position.distanceTo(rig.group.position);
+          const iffScale = clamp(dist * 0.048, 3.6, 16.5);
+          rig.iffSprite.scale.set(iffScale, iffScale * 0.3125, 1);
         }
       }
     }
-    for (const [id, vis] of this.playerMeshes) {
+    for (const [id, rig] of this.playerRigs) {
       if (!activePlayerIds.has(id)) {
-        this.scene.remove(vis.group);
-        this.playerMeshes.delete(id);
+        this.scene.remove(rig.group);
+        this.playerRigs.delete(id);
       }
     }
 
-    // 4. Sync Projectiles
+    // 4. Sync Luminous Projectiles
     const activeProjIds = new Set<number>();
     for (const proj of world.projectiles) {
       activeProjIds.add(proj.id);
@@ -666,7 +595,7 @@ export class BlueplateRenderer {
       }
       mesh.position.set(proj.pos.x, proj.pos.y, proj.pos.z);
       if (proj.discShape) {
-        mesh.rotation.y += dt * 22;
+        mesh.rotation.y += dt * 24;
       } else {
         mesh.lookAt(proj.pos.x + proj.vel.x, proj.pos.y + proj.vel.y, proj.pos.z + proj.vel.z);
       }
@@ -690,7 +619,7 @@ export class BlueplateRenderer {
       mesh.visible = dr.hp > 0;
       if (dr.hp > 0) {
         mesh.position.set(dr.pos.x, dr.pos.y, dr.pos.z);
-        mesh.rotation.y = world.timeSec * 1.8 + dr.phase;
+        mesh.rotation.y = world.timeSec * 1.9 + dr.phase;
       }
     }
     for (const [id, mesh] of this.droneMeshes) {
@@ -709,23 +638,22 @@ export class BlueplateRenderer {
       fm.rotation.y = world.timeSec * 0.9;
     }
 
-    // 7. Update Explosions
-    for (let i = this.explosions.length - 1; i >= 0; i--) {
-      const ex = this.explosions[i];
-      ex.age += dt;
-      if (ex.age >= ex.maxAge) {
-        this.scene.remove(ex.mesh, ex.ring);
-        this.explosions.splice(i, 1);
-        continue;
-      }
-      const p = ex.age / ex.maxAge;
-      const r = 0.8 + ex.maxRadius * p ** 0.55;
-      ex.mesh.scale.setScalar(r * 0.65);
-      (ex.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.72;
-      ex.ring.scale.setScalar(r);
-      (ex.ring.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.85;
+    // 7. Emit & update instanced VFX trails, ski sparks, explosions & alpine wind streaks
+    this.trailEmitAccum += dt;
+    if (this.trailEmitAccum >= 1 / 60) {
+      this.trailEmitAccum = Math.min(this.trailEmitAccum - 1 / 60, 0.05);
+      this.vfx.emitTrails(world.projectiles, world.players);
     }
+    this.vfx.update(dt, this.camera.position);
 
-    this.renderer.render(this.scene, this.camera);
+    // 8. Render 3D scene -> MSAA target -> 3-pass Kawase Bloom + ACES + Speedlines!
+    if (this.fallbackWebglMode) {
+      this.renderer.setRenderTarget(null);
+      this.renderer.render(this.scene, this.camera);
+    } else {
+      this.renderer.setRenderTarget(this.sceneTarget);
+      this.renderer.render(this.scene, this.camera);
+      this.runBloomAndComposite(speedKmh, human.downjetting);
+    }
   }
 }

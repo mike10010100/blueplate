@@ -66,13 +66,15 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+type MenuTab = 'play' | 'controller' | 'atproto';
+
 export class HudController {
   private readonly hudRoot: HTMLElement;
   private readonly overlayRoot: HTMLElement;
   private readonly callbacks: HudCallbacks;
 
   private dialog!: HTMLDialogElement;
-  private activeTab: 'loadout' | 'controller' = 'loadout';
+  private activeTab: MenuTab = 'play';
   private selection: MenuSelection;
   private atprotoHandle: string | null = null;
   private discoveredLobbies: DiscoveredLobby[] = [];
@@ -97,6 +99,8 @@ export class HudController {
 
   // Cached HUD DOM nodes
   private elCrosshair!: HTMLElement;
+  private elReloadWrap!: HTMLElement;
+  private elReloadFill!: HTMLElement;
   private elScoreDs!: HTMLElement;
   private elScoreBe!: HTMLElement;
   private elFlagDs!: HTMLElement;
@@ -164,10 +168,13 @@ export class HudController {
 
   openMenu(): void {
     this.stopRemapCapture();
-    this.renderDialogBody();
+    this.renderDialogBody('btn-deploy');
     if (!this.dialog.open) {
       this.dialog.showModal();
     }
+    this.dialog.querySelector<HTMLElement>('[data-focus-id="btn-deploy"]')?.focus({
+      preventScroll: true,
+    });
     this.startLivePadMonitor();
   }
 
@@ -190,7 +197,7 @@ export class HudController {
     const now = performance.now();
 
     for (const ev of events) {
-      if (ev.type === 'hit' && ev.actorId === humanId && ev.targetId !== humanId) {
+      if (ev.type === 'hit' && ev.actorId === humanId && ev.targetId !== hIdSafe(world)) {
         this.hitFlashUntil = now + (ev.isDirect ? 220 : 120);
         this.hitFlashDirect = Boolean(ev.isDirect);
       } else if (ev.type === 'accolade' && ev.actorId === humanId && ev.label) {
@@ -226,42 +233,59 @@ export class HudController {
     pointerLocked: boolean,
     usingGamepad: boolean,
     promptFamily: ResolvedPromptFamily,
+    autoSkiActive = false,
   ): void {
     const p = world.getHuman();
     const speedKmh = Math.round(len3(p.vel.x, p.vel.y, p.vel.z) * MS_TO_KMH);
     const now = performance.now();
 
-    // Update top-left hints dynamically when switching between Mouse+KB and Controller!
+    // Crisp 4-pill core flight bar (dynamically adapts to PlayStation / Xbox / Switch / KB+Mouse)
     const bindings = this.callbacks.getBindings();
-    const hintKey = `${usingGamepad ? 'gp' : 'kb'}:${promptFamily}:${bindings.southpawSticks ? 'sp' : 'std'}:${JSON.stringify(bindings.gamepad.ski)}:${JSON.stringify(bindings.gamepad.jet)}:${JSON.stringify(bindings.gamepad.downjet)}:${JSON.stringify(bindings.gamepad.fire)}`;
+    const hintKey = `${usingGamepad ? 'gp' : 'kb'}:${promptFamily}:${JSON.stringify(bindings.gamepad.ski)}:${JSON.stringify(bindings.gamepad.toggleSki)}:${JSON.stringify(bindings.gamepad.jet)}:${JSON.stringify(bindings.gamepad.downjet)}:${JSON.stringify(bindings.gamepad.fire)}:${JSON.stringify(bindings.gamepad.menu)}`;
     if (hintKey !== this.lastHintModeKey) {
       this.lastHintModeKey = hintKey;
       if (usingGamepad) {
         const fmt = (act: GameAction) =>
           bindings.gamepad[act][0]
             ? formatGamepadBinding(bindings.gamepad[act][0], promptFamily)
-            : 'UNBOUND';
-        const moveStick = bindings.southpawSticks ? 'R-STICK' : 'L-STICK';
-        const aimStick = bindings.southpawSticks ? 'L-STICK' : 'R-STICK';
+            : '—';
         this.elHints.innerHTML = `
-          <div><strong>${moveStick}</strong> Move · <strong>${aimStick}</strong> Aim · <strong>${escapeHtml(fmt('ski'))}</strong> Ski · <strong>${escapeHtml(fmt('jet'))}</strong> Jet · <strong>${escapeHtml(fmt('downjet'))}</strong> Downjet</div>
-          <div><strong>${escapeHtml(fmt('fire'))}</strong> Fire · <strong>${escapeHtml(fmt('grenade'))}</strong> Nitron · <strong>${escapeHtml(fmt('swapWeapon'))}</strong> Swap · <strong>${escapeHtml(fmt('vgsShazbot'))}</strong> Shazbot! · <strong>${escapeHtml(fmt('menu'))}</strong> Menu</div>
+          <span class="hud-pill"><kbd>${escapeHtml(fmt('ski'))}/${escapeHtml(fmt('toggleSki'))}</kbd> SKI</span>
+          <span class="hud-pill"><kbd>${escapeHtml(fmt('jet'))}</kbd> JET</span>
+          <span class="hud-pill"><kbd>${escapeHtml(fmt('downjet'))}</kbd> DOWNJET</span>
+          <span class="hud-pill"><kbd>${escapeHtml(fmt('fire'))}</kbd> FIRE</span>
+          <span class="hud-pill dim"><kbd>${escapeHtml(fmt('menu'))}</kbd> MENU</span>
         `;
       } else {
         this.elHints.innerHTML = `
-          <div><strong>SPACE</strong> Ski · <strong>RMB</strong> Jet · <strong>SHIFT/CTRL</strong> Downjet</div>
-          <div><strong>LMB</strong> Fire · <strong>G</strong> Nitron · <strong>V</strong> VGS (VGS=Shazbot!) · <strong>X</strong> 3rd-Person · <strong>TAB/B</strong> Menu</div>
+          <span class="hud-pill"><kbd>SPACE</kbd> SKI</span>
+          <span class="hud-pill"><kbd>RMB</kbd> JET</span>
+          <span class="hud-pill"><kbd>SHIFT</kbd> DOWNJET</span>
+          <span class="hud-pill"><kbd>LMB</kbd> FIRE</span>
+          <span class="hud-pill dim"><kbd>TAB</kbd> MENU</span>
         `;
       }
     }
 
-    // Crosshair hit flash
+    // Crosshair hit flash + crisp Spinfusor/weapon reload progress indicator
     const flashing = now < this.hitFlashUntil;
     this.elCrosshair.className = flashing
       ? this.hitFlashDirect
         ? 'crosshair direct'
         : 'crosshair hit'
       : 'crosshair';
+
+    const activeSpec = WEAPONS[p.weapons[p.activeSlot]];
+    if (p.fireCooldown > 0.02 && activeSpec.fireIntervalSec >= 0.45) {
+      const pct = Math.max(
+        0,
+        Math.min(100, (1 - p.fireCooldown / activeSpec.fireIntervalSec) * 100),
+      );
+      this.elReloadWrap.style.opacity = '1';
+      this.elReloadFill.style.width = `${pct}%`;
+    } else {
+      this.elReloadWrap.style.opacity = '0';
+    }
 
     // Top scoreboard
     this.elScoreDs.textContent = String(world.teamScores[0]);
@@ -295,6 +319,7 @@ export class HudController {
     this.elSpeedVal.textContent = String(speedKmh);
     this.elSpeedVal.className =
       speedKmh >= 240 ? 'speed-val blazing' : speedKmh >= 150 ? 'speed-val fast' : 'speed-val';
+    this.elPillSki.textContent = autoSkiActive ? 'AUTO-SKI' : 'SKI';
     this.elPillSki.className = p.skiing ? 'pill-tag on-ski' : 'pill-tag';
     this.elPillJet.className = p.jetting ? 'pill-tag on-jet' : 'pill-tag';
     this.elPillDownjet.className = p.downjetting ? 'pill-tag on-downjet' : 'pill-tag';
@@ -305,9 +330,19 @@ export class HudController {
     // Weapons & pack card
     const w0 = WEAPONS[p.weapons[0]];
     const w1 = WEAPONS[p.weapons[1]];
-    this.elWep0.textContent = `[1] ${w0.shortName}`;
+    const swapHint = usingGamepad
+      ? formatGamepadBinding(
+          bindings.gamepad.swapWeapon[0] ?? { kind: 'button', index: 3 },
+          promptFamily,
+        )
+      : '';
+    this.elWep0.textContent = usingGamepad
+      ? `${p.activeSlot === 0 ? '▸ ' : ''}${w0.shortName}${p.activeSlot === 1 ? ` [${swapHint}]` : ''}`
+      : `[1] ${w0.shortName}`;
     this.elWep0.className = p.activeSlot === 0 ? 'weapon-item active' : 'weapon-item';
-    this.elWep1.textContent = `[2] ${w1.shortName}`;
+    this.elWep1.textContent = usingGamepad
+      ? `${p.activeSlot === 1 ? '▸ ' : ''}${w1.shortName}${p.activeSlot === 0 ? ` [${swapHint}]` : ''}`
+      : `[2] ${w1.shortName}`;
     this.elWep1.className = p.activeSlot === 1 ? 'weapon-item active' : 'weapon-item';
     const gKey = usingGamepad
       ? formatGamepadBinding(
@@ -375,6 +410,7 @@ export class HudController {
       <div class="crosshair" id="bp-crosshair">
         <div class="crosshair-ring"></div>
         <div class="crosshair-dot"></div>
+        <div class="crosshair-reload" id="bp-reload-wrap"><div class="crosshair-reload-fill" id="bp-reload-fill"></div></div>
       </div>
 
       <div class="hud-top">
@@ -383,7 +419,7 @@ export class HudController {
         <div class="score-team be"><span class="flag-pill" id="bp-flag-be">HOME</span><span class="score-num" id="bp-score-be">0</span><span>BE</span></div>
       </div>
 
-      <div class="hud-hints" id="bp-hints"></div>
+      <div class="hud-pills-bar" id="bp-hints"></div>
 
       <div class="accolade-banner" id="bp-accolade">
         <div id="bp-accolade-main"></div>
@@ -393,7 +429,7 @@ export class HudController {
       <div class="killfeed" id="bp-killfeed"></div>
       <div class="vgs-menu" id="bp-vgs-menu" style="display:none"></div>
       <div class="vgs-feed" id="bp-vgs-feed"></div>
-      <div class="click-to-lock" id="bp-click-lock" style="display:none">CLICK ARENA TO LOCK MOUSE · OR MOVE CONTROLLER STICKS · TAB FOR MENU</div>
+      <div class="click-to-lock" id="bp-click-lock" style="display:none">CLICK TO AIM WITH MOUSE · OR USE CONTROLLER STICKS · TAB FOR MENU</div>
 
       <div class="hud-bottom">
         <div class="meter-card">
@@ -426,6 +462,8 @@ export class HudController {
     `;
 
     this.elCrosshair = this.hudRoot.querySelector('#bp-crosshair') as HTMLElement;
+    this.elReloadWrap = this.hudRoot.querySelector('#bp-reload-wrap') as HTMLElement;
+    this.elReloadFill = this.hudRoot.querySelector('#bp-reload-fill') as HTMLElement;
     this.elScoreDs = this.hudRoot.querySelector('#bp-score-ds') as HTMLElement;
     this.elScoreBe = this.hudRoot.querySelector('#bp-score-be') as HTMLElement;
     this.elFlagDs = this.hudRoot.querySelector('#bp-flag-ds') as HTMLElement;
@@ -466,16 +504,14 @@ export class HudController {
       this.stopLivePadMonitor();
       const rv = this.dialog.returnValue;
       this.dialog.returnValue = '';
-      if (rv === 'deploy') {
-        this.callbacks.onApplyAndPlay(this.selection, false);
-      } else if (rv === 'restart') {
+      if (rv === 'restart') {
         this.callbacks.onApplyAndPlay(this.selection, true);
       } else {
         this.callbacks.onApplyAndPlay(this.selection, false);
       }
     });
 
-    this.renderDialogBody();
+    this.renderDialogBody('btn-deploy');
   }
 
   private getPrimaryGamepad(): Gamepad | null {
@@ -495,7 +531,7 @@ export class HudController {
         const pad = this.getPrimaryGamepad();
         if (!pad) {
           el.textContent =
-            'No gamepad detected yet — press any button on your DualSense, Xbox, or Switch Pro controller to wake it up.';
+            'No controller awake yet — press any button on your DualSense, Xbox, or Switch Pro pad.';
         } else {
           const lx = (pad.axes[0] ?? 0).toFixed(2);
           const ly = (pad.axes[1] ?? 0).toFixed(2);
@@ -503,7 +539,7 @@ export class HudController {
           const ry = (pad.axes[3] ?? 0).toFixed(2);
           const l2 = Math.round((pad.buttons[6]?.value ?? 0) * 100);
           const r2 = Math.round((pad.buttons[7]?.value ?? 0) * 100);
-          el.textContent = `${pad.id.slice(0, 38)} · L(${lx},${ly}) · R-CAM(${rx},${ry}) · L2:${l2}% · R2:${r2}%`;
+          el.textContent = `${pad.id.slice(0, 38)} · L(${lx},${ly}) · R-AIM(${rx},${ry}) · L2:${l2}% · R2:${r2}%`;
         }
       }
       this.monitorRaf = requestAnimationFrame(tick);
@@ -536,12 +572,13 @@ export class HudController {
     this.captureKeyCancel = (e: KeyboardEvent) => {
       if (e.code === 'Escape') {
         e.preventDefault();
+        const prevAct = this.capturingAction;
         this.stopRemapCapture();
-        this.renderDialogBody();
+        this.renderDialogBody(prevAct ? `rebind-${prevAct}` : undefined);
       }
     };
     window.addEventListener('keydown', this.captureKeyCancel, true);
-    this.renderDialogBody();
+    this.renderDialogBody(`rebind-${action}`);
 
     const startMs = performance.now();
     const pollCapture = () => {
@@ -576,11 +613,12 @@ export class HudController {
             }
           }
           if (bound) {
+            const doneAction = this.capturingAction;
             const next = cloneBindings(this.callbacks.getBindings());
-            next.gamepad[this.capturingAction] = [bound];
+            next.gamepad[doneAction] = [bound];
             this.callbacks.onUpdateBindings(next);
             this.stopRemapCapture();
-            this.renderDialogBody();
+            this.renderDialogBody(`rebind-${doneAction}`);
             return;
           }
         }
@@ -606,131 +644,104 @@ export class HudController {
     }
   }
 
-  private renderLoadoutTab(): string {
+  private renderPlayTab(): string {
     const armor = ARMOR_CLASSES[this.selection.armorClass];
     const packInfo = PACK_LABELS[this.selection.pack];
+    const b = this.callbacks.getBindings();
+    const fam = resolvePromptFamily(b.buttonPromptStyle, this.getPrimaryGamepad()?.id);
+    const fmt = (act: GameAction) =>
+      b.gamepad[act][0] ? formatGamepadBinding(b.gamepad[act][0], fam) : '—';
+
     return `
-      <div class="modal-grid">
+      <div class="modal-grid two-col">
         <section class="card">
-          <h2>1. Armor Class</h2>
-          <div class="btn-row">
-            ${(['light', 'medium', 'heavy'] as ArmorClassId[])
-              .map(
-                (id) =>
-                  `<button type="button" class="btn${this.selection.armorClass === id ? ' selected' : ''}" data-class="${id}">${ARMOR_CLASSES[id].name.toUpperCase()} (${ARMOR_CLASSES[id].callsign})</button>`,
-              )
-              .join('')}
-          </div>
-          <p class="pack-desc">HP: ${armor.maxHp} · Base Energy: ${armor.maxEnergy} · Soft Ski Cap: ${Math.round(armor.skiMaxSoftSpeed * MS_TO_KMH)} km/h</p>
-
-          <h2 style="margin-top:14px">2. Thruster / Utility Pack</h2>
-          <div class="btn-row">
-            ${armor.allowedPacks
-              .map(
-                (pid) =>
-                  `<button type="button" class="btn${this.selection.pack === pid ? ' selected' : ''}" data-pack="${pid}">${PACK_LABELS[pid].name}</button>`,
-              )
-              .join('')}
-          </div>
-          <p class="pack-desc">${escapeHtml(packInfo.desc)}</p>
-
-          <h2 style="margin-top:14px">3. Weapon Slots</h2>
-          <label class="field">
-            Primary [1]
-            <select data-wep-slot="0">
-              ${armor.allowedWeapons
-                .map(
-                  (wid) =>
-                    `<option value="${wid}"${this.selection.weapons[0] === wid ? ' selected' : ''}>${WEAPONS[wid].name}</option>`,
-                )
-                .join('')}
-            </select>
-          </label>
-          <label class="field">
-            Secondary [2]
-            <select data-wep-slot="1">
-              ${armor.allowedWeapons
-                .map(
-                  (wid) =>
-                    `<option value="${wid}"${this.selection.weapons[1] === wid ? ' selected' : ''}>${WEAPONS[wid].name}</option>`,
-                )
-                .join('')}
-            </select>
-          </label>
-        </section>
-
-        <section class="card">
-          <h2>Match Mode &amp; Skiing Bots</h2>
-          <div class="btn-row" style="margin-bottom:10px">
+          <h2>Match Setup</h2>
+          <div class="btn-row" style="margin-bottom:12px">
             ${(['ctf', 'tdm', 'sandbox'] as GameModeId[])
               .map(
                 (m) =>
-                  `<button type="button" class="btn${this.selection.mode === m ? ' selected' : ''}" data-mode="${m}">${m === 'ctf' ? '5v5 CTF' : m === 'tdm' ? '5v5 TDM' : 'SOLO DRONES'}</button>`,
+                  `<button type="button" class="btn${this.selection.mode === m ? ' selected' : ''}" data-mode="${m}" data-focus-id="mode-${m}">${m === 'ctf' ? '5v5 CTF' : m === 'tdm' ? '5v5 TDM' : 'SOLO DRONES'}</button>`,
               )
               .join('')}
           </div>
           <label class="field">
             Bot Skill
-            <select data-bot-diff>
+            <select data-bot-diff data-focus-id="select-bot-diff">
               <option value="rookie"${this.selection.botDifficulty === 'rookie' ? ' selected' : ''}>Rookie</option>
               <option value="veteran"${this.selection.botDifficulty === 'veteran' ? ' selected' : ''}>Veteran</option>
               <option value="shazbot"${this.selection.botDifficulty === 'shazbot' ? ' selected' : ''}>Shazbot (Ace)</option>
             </select>
           </label>
           <div class="btn-row" style="margin-top:8px">
-            <button type="button" class="btn${this.selection.thirdPerson ? ' selected' : ''}" data-toggle-cam>
+            <button type="button" class="btn${this.selection.thirdPerson ? ' selected' : ''}" data-toggle-cam data-focus-id="toggle-cam">
               ${this.selection.thirdPerson ? 'CAMERA: 3RD-PERSON' : 'CAMERA: 1ST-PERSON'}
             </button>
-            <button type="button" class="btn${this.selection.muted ? ' selected' : ''}" data-toggle-mute>
+            <button type="button" class="btn${this.selection.muted ? ' selected' : ''}" data-toggle-mute data-focus-id="toggle-mute">
               ${this.selection.muted ? 'AUDIO: MUTED' : 'AUDIO: ON'}
             </button>
           </div>
 
-          <h2 style="margin-top:14px">Flight &amp; Twin-Stick Controls</h2>
+          <h2 style="margin-top:16px">How To Fly (Quick Guide)</h2>
           <div class="controls-grid">
-            <div><strong>L-Stick / WASD</strong> Move &amp; Carve</div>
-            <div><strong>R-Stick / Mouse</strong> Free 3D Aim</div>
-            <div><strong>L1 / SPACE</strong> Hold to Ski</div>
-            <div><strong>L2 / RMB</strong> Jetpack Up</div>
-            <div><strong>R1 / SHIFT</strong> Downjet Pack</div>
-            <div><strong>R2 / LMB</strong> Fire Weapon</div>
-            <div><strong>○ / G</strong> Nitron / Frag</div>
-            <div><strong>D→ / V-G-S</strong> Shazbot!</div>
+            <div><strong>${escapeHtml(fmt('ski'))} / SPACE</strong> Hold to Ski</div>
+            <div><strong>${escapeHtml(fmt('toggleSki'))} / Z</strong> Toggle Auto-Ski</div>
+            <div><strong>${escapeHtml(fmt('jet'))} / RMB</strong> Jetpack Up</div>
+            <div><strong>${escapeHtml(fmt('downjet'))} / SHIFT</strong> Downjet Dive</div>
+            <div><strong>${escapeHtml(fmt('fire'))} / LMB</strong> Fire Weapon</div>
+            <div><strong>${escapeHtml(fmt('jump'))} / C</strong> Hop / Jump</div>
+            <div><strong>${escapeHtml(fmt('grenade'))} / G</strong> Nitron Boost</div>
+            <div><strong>R-STICK / MOUSE</strong> Free 3D Aim</div>
           </div>
         </section>
 
         <section class="card">
-          <h2>ATProto Identity &amp; SkyMatch</h2>
-          ${
-            this.atprotoHandle
-              ? `<p class="pack-desc" style="margin-top:0;color:var(--emerald)">Signed in as <strong>@${escapeHtml(this.atprotoHandle)}</strong></p>
-                 <div class="btn-row" style="margin-top:8px">
-                   <button type="button" class="btn" data-at-signout>Sign Out</button>
-                   <button type="button" class="btn" data-skymatch-scan>Scan Live Lobbies</button>
-                 </div>`
-              : `<label class="field">
-                   Bluesky Handle (OAuth 2.1 + DPoP)
-                   <input type="text" id="bp-at-handle" placeholder="you.bsky.social" autocomplete="username" />
-                 </label>
-                 <div class="btn-row">
-                   <button type="button" class="btn" data-at-signin>Sign in with Bluesky</button>
-                   <button type="button" class="btn" data-skymatch-scan>Scan Live Lobbies</button>
-                 </div>`
-          }
-          <p class="pack-desc">${escapeHtml(this.skyMatchStatus)}</p>
-          ${
-            this.discoveredLobbies.length > 0
-              ? `<div style="margin-top:8px;font-family:var(--font-mono);font-size:11px">
-                  ${this.discoveredLobbies
-                    .slice(0, 4)
-                    .map(
-                      (l) =>
-                        `<div>• ${escapeHtml(l.record.hostHandle)} · ${escapeHtml(l.record.mode.toUpperCase())} (${l.record.playerCount}/${l.record.maxPlayers})</div>`,
-                    )
-                    .join('')}
-                 </div>`
-              : ''
-          }
+          <h2>Armor Class &amp; Pack</h2>
+          <div class="btn-row">
+            ${(['light', 'medium', 'heavy'] as ArmorClassId[])
+              .map(
+                (id) =>
+                  `<button type="button" class="btn${this.selection.armorClass === id ? ' selected' : ''}" data-class="${id}" data-focus-id="class-${id}">${ARMOR_CLASSES[id].name.toUpperCase()}</button>`,
+              )
+              .join('')}
+          </div>
+          <p class="pack-desc">${armor.callsign} · ${armor.maxHp} HP · ${armor.maxEnergy} EN · ${Math.round(armor.skiMaxSoftSpeed * MS_TO_KMH)} km/h soft cap</p>
+
+          <h2 style="margin-top:14px">Thruster / Utility Pack</h2>
+          <div class="btn-row">
+            ${armor.allowedPacks
+              .map(
+                (pid) =>
+                  `<button type="button" class="btn${this.selection.pack === pid ? ' selected' : ''}" data-pack="${pid}" data-focus-id="pack-${pid}">${PACK_LABELS[pid].name}</button>`,
+              )
+              .join('')}
+          </div>
+          <p class="pack-desc">${escapeHtml(packInfo.desc)}</p>
+
+          <h2 style="margin-top:14px">Weapons</h2>
+          <div class="field-pair">
+            <label class="field">
+              Primary [1]
+              <select data-wep-slot="0" data-focus-id="select-wep-0">
+                ${armor.allowedWeapons
+                  .map(
+                    (wid) =>
+                      `<option value="${wid}"${this.selection.weapons[0] === wid ? ' selected' : ''}>${WEAPONS[wid].name}</option>`,
+                  )
+                  .join('')}
+              </select>
+            </label>
+            <label class="field">
+              Secondary [2]
+              <select data-wep-slot="1" data-focus-id="select-wep-1">
+                ${armor.allowedWeapons
+                  .map(
+                    (wid) =>
+                      `<option value="${wid}"${this.selection.weapons[1] === wid ? ' selected' : ''}>${WEAPONS[wid].name}</option>`,
+                  )
+                  .join('')}
+              </select>
+            </label>
+          </div>
         </section>
       </div>
     `;
@@ -745,46 +756,49 @@ export class HudController {
     const dsBadge = ds.connected
       ? `CONNECTED (${(ds.transport ?? 'usb').toUpperCase()} · ${ds.productName ?? 'DualSense'})`
       : ds.webHidSupported
-        ? 'PAIR PS5 DUALSENSE (ADAPTIVE TRIGGERS + V2 HAPTICS + LEDS)'
-        : 'WebHID DualSense requires Chrome/Edge/Brave HTTPS (Standard rumble active)';
+        ? 'PAIR PS5 DUALSENSE (TRIGGERS + HAPTICS + LEDS)'
+        : 'WebHID requires Chrome/Edge/Brave HTTPS (Standard rumble active)';
 
     return `
-      <div class="gp-live-bar" data-gp-live>Checking for connected gamepad...</div>
+      <div class="gp-live-bar" data-gp-live>Checking for connected controller...</div>
       ${
         this.capturingAction
-          ? `<div class="gp-capture-banner">LISTENING FOR "${escapeHtml(GAME_ACTIONS.find((a) => a.id === this.capturingAction)?.label ?? this.capturingAction)}" — Press any controller button, trigger, or stick direction (ESC to cancel)...</div>`
+          ? `<div class="gp-capture-banner">LISTENING FOR "${escapeHtml(GAME_ACTIONS.find((a) => a.id === this.capturingAction)?.label ?? this.capturingAction)}" — Press any button, trigger, or stick direction (ESC to cancel)...</div>`
           : ''
       }
 
-      <div class="modal-grid">
+      <div class="modal-grid two-col">
         <section class="card">
           <h2>Twin-Stick Aim &amp; Presets</h2>
           <div class="btn-row" style="margin-bottom:10px">
             ${GAMEPAD_PRESETS.map(
               (pr) =>
-                `<button type="button" class="btn" data-gp-preset="${pr.id}">${escapeHtml(pr.label)}</button>`,
+                `<button type="button" class="btn" data-gp-preset="${pr.id}" data-focus-id="gp-preset-${pr.id}">${escapeHtml(pr.label)}</button>`,
             ).join('')}
-            <button type="button" class="btn" data-gp-reset>RESET DEFAULTS</button>
+            <button type="button" class="btn" data-gp-reset data-focus-id="gp-reset">RESET DEFAULTS</button>
           </div>
           <label class="slider-row">
             <span>Right-Stick Aim Sens (${b.lookSensitivity.toFixed(2)}×)</span>
-            <input type="range" min="0.5" max="2.5" step="0.05" value="${b.lookSensitivity}" data-gp-slider="lookSensitivity" />
+            <input type="range" min="0.5" max="2.5" step="0.05" value="${b.lookSensitivity}" data-gp-slider="lookSensitivity" data-focus-id="slider-lookSensitivity" />
           </label>
           <label class="slider-row">
             <span>Stick Deadzone (${Math.round(b.gamepadDeadzone * 100)}%)</span>
-            <input type="range" min="0.04" max="0.32" step="0.01" value="${b.gamepadDeadzone}" data-gp-slider="gamepadDeadzone" />
+            <input type="range" min="0.04" max="0.32" step="0.01" value="${b.gamepadDeadzone}" data-gp-slider="gamepadDeadzone" data-focus-id="slider-gamepadDeadzone" />
           </label>
           <div class="btn-row" style="margin-top:8px">
-            <button type="button" class="btn${b.invertY ? ' selected' : ''}" data-gp-toggle="invertY">
-              INVERT LOOK Y: ${b.invertY ? 'ON' : 'OFF'}
+            <button type="button" class="btn${b.controllerAimAssist ? ' selected' : ''}" data-gp-toggle="controllerAimAssist" data-focus-id="toggle-aimAssist">
+              AIM ASSIST: ${b.controllerAimAssist ? 'ON' : 'OFF'}
             </button>
-            <button type="button" class="btn${b.southpawSticks ? ' selected' : ''}" data-gp-toggle="southpawSticks">
-              SOUTHPAW STICKS: ${b.southpawSticks ? 'ON' : 'OFF'}
+            <button type="button" class="btn${b.invertY ? ' selected' : ''}" data-gp-toggle="invertY" data-focus-id="toggle-invertY">
+              INVERT Y: ${b.invertY ? 'ON' : 'OFF'}
+            </button>
+            <button type="button" class="btn${b.southpawSticks ? ' selected' : ''}" data-gp-toggle="southpawSticks" data-focus-id="toggle-southpaw">
+              SOUTHPAW: ${b.southpawSticks ? 'ON' : 'OFF'}
             </button>
           </div>
           <label class="field" style="margin-top:10px">
             Button Glyph Style
-            <select data-gp-glyphs>
+            <select data-gp-glyphs data-focus-id="select-glyphs">
               ${(['auto', 'playstation', 'xbox', 'nintendo', 'generic'] as ButtonPromptStyle[])
                 .map(
                   (st) =>
@@ -796,39 +810,39 @@ export class HudController {
         </section>
 
         <section class="card">
-          <h2>PS5 DualSense &amp; Haptics Feel Lab</h2>
+          <h2>PS5 DualSense &amp; Haptics</h2>
           <div class="btn-row" style="margin-bottom:10px">
-            <button type="button" class="btn${ds.connected ? ' selected' : ' primary'}" data-ds-connect${ds.webHidSupported ? '' : ' disabled'}>
+            <button type="button" class="btn${ds.connected ? ' selected' : ' primary'}" data-ds-connect data-focus-id="btn-ds-connect"${ds.webHidSupported ? '' : ' disabled'}>
               ${escapeHtml(dsBadge)}
             </button>
           </div>
           ${ds.lastError ? `<p class="pack-desc" style="color:var(--crimson)">${escapeHtml(ds.lastError)}</p>` : ''}
           <div class="btn-row" style="margin-bottom:8px">
-            <button type="button" class="btn${b.hapticsEnabled ? ' selected' : ''}" data-gp-toggle="hapticsEnabled">
+            <button type="button" class="btn${b.hapticsEnabled ? ' selected' : ''}" data-gp-toggle="hapticsEnabled" data-focus-id="toggle-haptics">
               HAPTICS: ${b.hapticsEnabled ? 'ON' : 'OFF'}
             </button>
           </div>
           <label class="slider-row">
             <span>Body Rumble (${Math.round(b.hapticsIntensity * 100)}%)</span>
-            <input type="range" min="0" max="1" step="0.05" value="${b.hapticsIntensity}" data-gp-slider="hapticsIntensity" />
+            <input type="range" min="0" max="1" step="0.05" value="${b.hapticsIntensity}" data-gp-slider="hapticsIntensity" data-focus-id="slider-haptics" />
           </label>
           <label class="slider-row">
-            <span>Adaptive Trigger Force (${Math.round(b.triggerResistanceIntensity * 100)}%)</span>
-            <input type="range" min="0" max="1" step="0.05" value="${b.triggerResistanceIntensity}" data-gp-slider="triggerResistanceIntensity" />
+            <span>Adaptive Triggers (${Math.round(b.triggerResistanceIntensity * 100)}%)</span>
+            <input type="range" min="0" max="1" step="0.05" value="${b.triggerResistanceIntensity}" data-gp-slider="triggerResistanceIntensity" data-focus-id="slider-triggers" />
           </label>
-          <p class="pack-desc" style="margin-bottom:8px">Test tactile cues right on your controller:</p>
+          <p class="pack-desc" style="margin-bottom:8px">Test tactile cues on your controller:</p>
           <div class="btn-row">
-            <button type="button" class="btn" data-demo-cue="spinfusor">Spinfusor Kick</button>
-            <button type="button" class="btn" data-demo-cue="downjet">Downjet Plunge</button>
-            <button type="button" class="btn" data-demo-cue="ski-carve">Ski Carve</button>
-            <button type="button" class="btn" data-demo-cue="blueplate">Blue Plate!</button>
-            <button type="button" class="btn" data-demo-cue="low-energy">Low Energy Jet</button>
+            <button type="button" class="btn" data-demo-cue="spinfusor" data-focus-id="demo-spinfusor">Spinfusor</button>
+            <button type="button" class="btn" data-demo-cue="downjet" data-focus-id="demo-downjet">Downjet</button>
+            <button type="button" class="btn" data-demo-cue="ski-carve" data-focus-id="demo-ski">Ski Carve</button>
+            <button type="button" class="btn" data-demo-cue="blueplate" data-focus-id="demo-bp">Blue Plate!</button>
+            <button type="button" class="btn" data-demo-cue="low-energy" data-focus-id="demo-lowen">Low Energy</button>
           </div>
         </section>
       </div>
 
       <section class="card" style="margin-top:12px">
-        <h2>Gamepad Action Remapping (Click or Press ✕/A to Rebind)</h2>
+        <h2>Gamepad Action Remapping</h2>
         <div class="remap-list">
           ${GAME_ACTIONS.map((act) => {
             const list = b.gamepad[act.id] ?? [];
@@ -844,7 +858,7 @@ export class HudController {
                 </div>
                 <div>
                   <span class="remap-val">${escapeHtml(formatted)}</span>
-                  <button type="button" class="btn" data-rebind-gp="${act.id}">REBIND</button>
+                  <button type="button" class="btn" data-rebind-gp="${act.id}" data-focus-id="rebind-${act.id}">REBIND</button>
                 </div>
               </div>
             `;
@@ -854,45 +868,129 @@ export class HudController {
     `;
   }
 
-  private renderDialogBody(): void {
+  private renderAtprotoTab(): string {
+    return `
+      <div class="modal-grid two-col">
+        <section class="card">
+          <h2>Bluesky Identity (ATProto OAuth 2.1)</h2>
+          ${
+            this.atprotoHandle
+              ? `<p class="pack-desc" style="margin-top:0;color:var(--emerald)">Signed in as <strong>@${escapeHtml(this.atprotoHandle)}</strong></p>
+                 <div class="btn-row" style="margin-top:10px">
+                   <button type="button" class="btn" data-at-signout data-focus-id="btn-at-signout">Sign Out</button>
+                 </div>`
+              : `<label class="field">
+                   Bluesky Handle
+                   <input type="text" id="bp-at-handle" placeholder="you.bsky.social" autocomplete="username" data-focus-id="input-at-handle" />
+                 </label>
+                 <div class="btn-row">
+                   <button type="button" class="btn primary" data-at-signin data-focus-id="btn-at-signin">Sign in with Bluesky</button>
+                 </div>`
+          }
+          <p class="pack-desc">Your ATProto handle displays in-game on killfeeds, IFF badges, and SkyMatch lobbies without any central game server.</p>
+        </section>
+
+        <section class="card">
+          <h2>SkyMatch Decentralized Server Browser</h2>
+          <div class="btn-row" style="margin-bottom:8px">
+            <button type="button" class="btn" data-skymatch-scan data-focus-id="btn-skymatch-scan">Scan Live ATProto Lobbies</button>
+          </div>
+          <p class="pack-desc">${escapeHtml(this.skyMatchStatus)}</p>
+          ${
+            this.discoveredLobbies.length > 0
+              ? `<div style="margin-top:10px;font-family:var(--font-mono);font-size:11px">
+                  ${this.discoveredLobbies
+                    .slice(0, 6)
+                    .map(
+                      (l) =>
+                        `<div>• ${escapeHtml(l.record.hostHandle)} · ${escapeHtml(l.record.mode.toUpperCase())} (${l.record.playerCount}/${l.record.maxPlayers})</div>`,
+                    )
+                    .join('')}
+                 </div>`
+              : ''
+          }
+        </section>
+      </div>
+    `;
+  }
+
+  private renderDialogBody(explicitFocusId?: string): void {
+    // Capture focus & scroll position BEFORE replacing DOM so controller D-Pad nav NEVER drops focus!
+    const activeEl = document.activeElement as HTMLElement | null;
+    const prevFocusId =
+      explicitFocusId ??
+      (activeEl && this.dialog.contains(activeEl)
+        ? activeEl.closest<HTMLElement>('[data-focus-id]')?.getAttribute('data-focus-id')
+        : null);
+    const prevScrollTop = this.dialog.querySelector<HTMLElement>('.modal-shell')?.scrollTop ?? 0;
+
+    const modeLabel =
+      this.selection.mode === 'ctf'
+        ? '5v5 CTF'
+        : this.selection.mode === 'tdm'
+          ? '5v5 TDM'
+          : 'SOLO DRONES';
+
     this.dialog.innerHTML = `
       <div class="modal-shell">
         <div class="modal-header">
           <div>
             <h1 class="brand-title" id="bp-menu-title">BLUEPLATE</h1>
-            <p class="brand-sub">High-Velocity Browser FPS-Z · Katabatic Spire · ATProto &amp; DualSense Ready</p>
+            <p class="brand-sub">Katabatic Spire · Alpine Ski &amp; Downjet Arena</p>
           </div>
           <form method="dialog">
-            <button class="btn primary" value="deploy" autofocus>DROP IN &amp; SKI</button>
+            <button class="btn primary" value="deploy" data-focus-id="btn-deploy" autofocus>PLAY · ${modeLabel}</button>
           </form>
         </div>
 
         <div class="modal-tabs" role="tablist">
-          <button type="button" class="btn${this.activeTab === 'loadout' ? ' selected' : ''}" data-menu-tab="loadout">LOADOUT &amp; MATCH</button>
-          <button type="button" class="btn${this.activeTab === 'controller' ? ' selected' : ''}" data-menu-tab="controller">CONTROLLER &amp; DUALSENSE LAB</button>
+          <button type="button" class="btn${this.activeTab === 'play' ? ' selected' : ''}" data-menu-tab="play" data-focus-id="tab-play">PLAY &amp; LOADOUT</button>
+          <button type="button" class="btn${this.activeTab === 'controller' ? ' selected' : ''}" data-menu-tab="controller" data-focus-id="tab-controller">CONTROLLER</button>
+          <button type="button" class="btn${this.activeTab === 'atproto' ? ' selected' : ''}" data-menu-tab="atproto" data-focus-id="tab-atproto">ATPROTO</button>
         </div>
 
-        ${this.activeTab === 'loadout' ? this.renderLoadoutTab() : this.renderControllerTab()}
+        ${
+          this.activeTab === 'play'
+            ? this.renderPlayTab()
+            : this.activeTab === 'controller'
+              ? this.renderControllerTab()
+              : this.renderAtprotoTab()
+        }
 
         <div class="modal-footer">
-          <span class="brand-sub">Controller ready: L-Stick Move · R-Stick Free 3D Camera (dual-zone turn boost) · L1/✕ Ski · L2 Jet · R1 Downjet · R2 Fire</span>
+          <span class="brand-sub">L1 / SPACE Ski · L3 Auto-Ski · L2 / RMB Jet · R1 / SHIFT Downjet · R2 / LMB Fire</span>
           <form method="dialog" class="btn-row">
-            <button class="btn" value="restart">RESTART MATCH</button>
-            <button class="btn primary" value="deploy">PLAY NOW</button>
+            <button class="btn" value="restart" data-focus-id="btn-restart">RESTART MATCH</button>
+            <button class="btn primary" value="deploy" data-focus-id="btn-play-footer">DROP IN</button>
           </form>
         </div>
       </div>
     `;
 
     this.bindDialogEvents();
+
+    // Restore scroll + keyboard/controller focus cleanly!
+    const shell = this.dialog.querySelector<HTMLElement>('.modal-shell');
+    if (shell) shell.scrollTop = prevScrollTop;
+
+    if (this.dialog.open) {
+      const target =
+        (prevFocusId
+          ? this.dialog.querySelector<HTMLElement>(`[data-focus-id="${prevFocusId}"]`)
+          : null) ??
+        this.dialog.querySelector<HTMLElement>(`[data-focus-id="tab-${this.activeTab}"]`) ??
+        this.dialog.querySelector<HTMLElement>('[data-focus-id="btn-deploy"]');
+      target?.focus({ preventScroll: true });
+    }
   }
 
   private bindDialogEvents(): void {
     this.dialog.querySelectorAll<HTMLButtonElement>('[data-menu-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.stopRemapCapture();
-        this.activeTab = btn.dataset.menuTab === 'controller' ? 'controller' : 'loadout';
-        this.renderDialogBody();
+        const t = btn.dataset.menuTab;
+        this.activeTab = t === 'controller' || t === 'atproto' ? t : 'play';
+        this.renderDialogBody(`tab-${this.activeTab}`);
       });
     });
 
@@ -903,14 +1001,15 @@ export class HudController {
         this.selection.armorClass = id;
         this.selection.pack = spec.defaultPack;
         this.selection.weapons = [...spec.defaultWeapons];
-        this.renderDialogBody();
+        this.renderDialogBody(`class-${id}`);
       });
     });
 
     this.dialog.querySelectorAll<HTMLButtonElement>('[data-pack]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.selection.pack = btn.dataset.pack as PackId;
-        this.renderDialogBody();
+        const pid = btn.dataset.pack as PackId;
+        this.selection.pack = pid;
+        this.renderDialogBody(`pack-${pid}`);
       });
     });
 
@@ -923,8 +1022,9 @@ export class HudController {
 
     this.dialog.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.selection.mode = btn.dataset.mode as GameModeId;
-        this.renderDialogBody();
+        const m = btn.dataset.mode as GameModeId;
+        this.selection.mode = m;
+        this.renderDialogBody(`mode-${m}`);
       });
     });
 
@@ -936,12 +1036,12 @@ export class HudController {
 
     this.dialog.querySelector('[data-toggle-cam]')?.addEventListener('click', () => {
       this.selection.thirdPerson = !this.selection.thirdPerson;
-      this.renderDialogBody();
+      this.renderDialogBody('toggle-cam');
     });
 
     this.dialog.querySelector('[data-toggle-mute]')?.addEventListener('click', () => {
       this.selection.muted = !this.selection.muted;
-      this.renderDialogBody();
+      this.renderDialogBody('toggle-mute');
     });
 
     this.dialog.querySelector('[data-at-signin]')?.addEventListener('click', async () => {
@@ -949,16 +1049,16 @@ export class HudController {
       const handle = inp?.value.trim() ?? '';
       if (!handle) {
         this.skyMatchStatus = 'Enter your Bluesky handle first (e.g. alice.bsky.social)';
-        this.renderDialogBody();
+        this.renderDialogBody('input-at-handle');
         return;
       }
       this.skyMatchStatus = `Redirecting to ATProto OAuth for @${handle}...`;
-      this.renderDialogBody();
+      this.renderDialogBody('btn-at-signin');
       try {
         await this.callbacks.onAtprotoSignIn(handle);
       } catch (err) {
         this.skyMatchStatus = err instanceof Error ? err.message : 'ATProto sign-in failed';
-        this.renderDialogBody();
+        this.renderDialogBody('btn-at-signin');
       }
     });
 
@@ -966,12 +1066,12 @@ export class HudController {
       await this.callbacks.onAtprotoSignOut();
       this.atprotoHandle = null;
       this.skyMatchStatus = 'Signed out of ATProto session.';
-      this.renderDialogBody();
+      this.renderDialogBody('tab-atproto');
     });
 
     this.dialog.querySelector('[data-skymatch-scan]')?.addEventListener('click', async () => {
       this.skyMatchStatus = 'Scanning Bluesky Relay for live BLUEPLATE SkyMatch lobbies...';
-      this.renderDialogBody();
+      this.renderDialogBody('btn-skymatch-scan');
       try {
         const list = await this.callbacks.onRefreshSkyMatch();
         this.discoveredLobbies = list;
@@ -982,7 +1082,7 @@ export class HudController {
       } catch (err) {
         this.skyMatchStatus = err instanceof Error ? err.message : 'Relay scan failed';
       }
-      this.renderDialogBody();
+      this.renderDialogBody('btn-skymatch-scan');
     });
 
     // Controller & DualSense Lab bindings
@@ -991,13 +1091,13 @@ export class HudController {
         const presetId = btn.dataset.gpPreset as GamepadPresetId;
         const next = applyGamepadPreset(this.callbacks.getBindings(), presetId);
         this.callbacks.onUpdateBindings(next);
-        this.renderDialogBody();
+        this.renderDialogBody(`gp-preset-${presetId}`);
       });
     });
 
     this.dialog.querySelector('[data-gp-reset]')?.addEventListener('click', () => {
       this.callbacks.onUpdateBindings(createDefaultBindings());
-      this.renderDialogBody();
+      this.renderDialogBody('gp-reset');
     });
 
     this.dialog.querySelectorAll<HTMLInputElement>('[data-gp-slider]').forEach((sl) => {
@@ -1010,17 +1110,21 @@ export class HudController {
         const next = cloneBindings(this.callbacks.getBindings());
         next[key] = Number(sl.value);
         this.callbacks.onUpdateBindings(next);
-        this.renderDialogBody();
+        this.renderDialogBody(sl.dataset.focusId);
       });
     });
 
     this.dialog.querySelectorAll<HTMLButtonElement>('[data-gp-toggle]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const key = btn.dataset.gpToggle as 'invertY' | 'southpawSticks' | 'hapticsEnabled';
+        const key = btn.dataset.gpToggle as
+          | 'invertY'
+          | 'southpawSticks'
+          | 'hapticsEnabled'
+          | 'controllerAimAssist';
         const next = cloneBindings(this.callbacks.getBindings());
         next[key] = !next[key];
         this.callbacks.onUpdateBindings(next);
-        this.renderDialogBody();
+        this.renderDialogBody(btn.dataset.focusId);
       });
     });
 
@@ -1030,12 +1134,12 @@ export class HudController {
         const next = cloneBindings(this.callbacks.getBindings());
         next.buttonPromptStyle = (e.target as HTMLSelectElement).value as ButtonPromptStyle;
         this.callbacks.onUpdateBindings(next);
-        this.renderDialogBody();
+        this.renderDialogBody('select-glyphs');
       });
 
     this.dialog.querySelector('[data-ds-connect]')?.addEventListener('click', async () => {
       await this.callbacks.onConnectDualSense();
-      this.renderDialogBody();
+      this.renderDialogBody('btn-ds-connect');
     });
 
     this.dialog.querySelectorAll<HTMLButtonElement>('[data-demo-cue]').forEach((btn) => {
@@ -1050,4 +1154,8 @@ export class HudController {
       });
     });
   }
+}
+
+function hIdSafe(world: GameWorld): number {
+  return world.getHuman().id;
 }

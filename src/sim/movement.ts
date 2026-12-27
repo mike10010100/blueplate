@@ -4,12 +4,11 @@ import { resolveStructureCollisions } from './terrain';
 import type { MapDefinition, PlayerInput, PlayerState, SimEvent } from './types';
 
 /**
- * Pure deterministic 120 Hz FPS-Z Movement Integrator:
- * - Frictionless Skiing with continuous terrain-tangent projection (zero bowl-seam snags!)
- * - Responsive Jetpack upward + directional thrust
- * - Legions: Overdrive-inspired Downjet Pack (slam into slopes/bowls for massive speed!)
- * - Pathfinder Thrust Pack (instant directional speed burst)
- * - Soft high-speed aero cap keeping 250-360 km/h controllable and thrilling
+ * Pure deterministic 120 Hz FPS-Z Movement Integrator (v2 — Tuned for crisp Tribes: Ascend feel):
+ * - Frictionless Skiing with 100% tangential energy preservation & responsive speed-scaled carving
+ * - Zero low-speed molasses (pushing Forward while holding Ski accelerates cleanly up to ~80 km/h)
+ * - Snappy Jetpack ground-pop (+7.5 m/s instant liftoff) + responsive midair trajectory steering
+ * - Blistering Legions-style Downjet Pack: slam downward into bowls to surge 120 -> 260+ km/h!
  */
 export function stepPlayerMovement(
   p: PlayerState,
@@ -41,33 +40,32 @@ export function stepPlayerMovement(
     wishZ /= wishLen;
   }
 
-  // Pack activation (Thrust dash or Shield toggle)
-  if (input.packActivate) {
-    if (p.pack === 'thrust' && p.thrustCooldown <= 0 && p.energy >= 35) {
-      const dirX = wishLen > 0.1 ? wishX : basis.fwdX;
-      const dirZ = wishLen > 0.1 ? wishZ : basis.fwdZ;
-      const curSpd = len2(p.vel.x, p.vel.z);
-      const burst = curSpd < 45 ? 32.0 : 20.0;
-      p.vel.x += dirX * burst;
-      p.vel.z += dirZ * burst;
-      p.vel.y = Math.max(p.vel.y + 5.5, 6.5);
-      p.energy = Math.max(0, p.energy - 38);
-      p.energyRegenTimer = armor.energyRegenDelay + 0.15;
-      p.thrustCooldown = 4.2;
-      p.grounded = false;
-      events?.push({
-        type: 'thrust_dash',
-        timeSec,
-        actorId: p.id,
-        pos: { ...p.pos },
-      });
-    }
+  // Pack activation (Thrust dash)
+  if (input.packActivate && p.pack === 'thrust' && p.thrustCooldown <= 0 && p.energy >= 35) {
+    const dirX = wishLen > 0.1 ? wishX : basis.fwdX;
+    const dirZ = wishLen > 0.1 ? wishZ : basis.fwdZ;
+    const curSpd = len2(p.vel.x, p.vel.z);
+    const burst = curSpd < 45 ? 34.0 : 22.0;
+    p.vel.x += dirX * burst;
+    p.vel.z += dirZ * burst;
+    p.vel.y = Math.max(p.vel.y + 6.0, 7.5);
+    p.energy = Math.max(0, p.energy - 36);
+    p.energyRegenTimer = armor.energyRegenDelay + 0.12;
+    p.thrustCooldown = 4.0;
+    p.grounded = false;
+    events?.push({
+      type: 'thrust_dash',
+      timeSec,
+      actorId: p.id,
+      pos: { ...p.pos },
+    });
   }
+
   if (p.pack === 'shield') {
     if (p.shieldActive && p.energy <= 2) {
       p.shieldActive = false;
     } else if (p.shieldActive) {
-      p.energy = Math.max(0, p.energy - 6.5 * dt);
+      p.energy = Math.max(0, p.energy - 6.0 * dt);
       p.energyRegenTimer = 0.25;
     }
   } else {
@@ -78,17 +76,18 @@ export function stepPlayerMovement(
   const canDownjet = p.pack === 'downjet';
   const wantsDownjet = canDownjet && input.downjet && !wantsJet && p.energy > 0.5;
 
+  const prevJetting = p.jetting;
   p.jetting = wantsJet;
   p.downjetting = wantsDownjet;
   p.skiing = input.ski;
 
-  // Energy burn vs regeneration
+  // Energy burn vs crisp Tribes recharge
   if (wantsJet) {
     p.energy = Math.max(0, p.energy - armor.jetEnergyPerSec * dt);
     p.energyRegenTimer = armor.energyRegenDelay;
   } else if (wantsDownjet) {
     p.energy = Math.max(0, p.energy - armor.downjetEnergyPerSec * dt);
-    p.energyRegenTimer = armor.energyRegenDelay * 0.85;
+    p.energyRegenTimer = armor.energyRegenDelay * 0.8;
   } else if (p.energyRegenTimer > 0) {
     p.energyRegenTimer = Math.max(0, p.energyRegenTimer - dt);
   } else {
@@ -100,8 +99,8 @@ export function stepPlayerMovement(
   const terrainN = map.normalAt(p.pos.x, p.pos.z);
   const distAboveTerrain = p.pos.y - terrainY;
   const onTerrain =
-    distAboveTerrain <= 0.25 &&
-    dot3(p.vel.x, p.vel.y, p.vel.z, terrainN.x, terrainN.y, terrainN.z) <= 3.5;
+    distAboveTerrain <= 0.35 &&
+    dot3(p.vel.x, p.vel.y, p.vel.z, terrainN.x, terrainN.y, terrainN.z) <= 4.0;
 
   if (onTerrain && !wantsJet) {
     p.grounded = true;
@@ -112,9 +111,13 @@ export function stepPlayerMovement(
 
   const wasGrounded = p.grounded;
 
-  // Apply Jump impulse if grounded & tapping jump
-  if (input.jump && p.grounded) {
-    p.vel.y += armor.jumpImpulse;
+  // Crisp Jump / Ground-Jet Liftoff Pop (Tribes: Ascend signature feel!)
+  if (p.grounded && (input.jump || (wantsJet && !prevJetting))) {
+    p.vel.y = Math.max(p.vel.y, 0) + (input.jump ? armor.jumpImpulse : 7.8);
+    if (wishLen > 0.1 && len2(p.vel.x, p.vel.z) < 24) {
+      p.vel.x += wishX * 5.0;
+      p.vel.z += wishZ * 5.0;
+    }
     p.grounded = false;
   }
 
@@ -122,59 +125,57 @@ export function stepPlayerMovement(
     const n = p.lastTerrainNormal;
     if (input.ski) {
       // === FRICTIONLESS TRIBES SKIING ===
-      // Project gravity onto slope tangent -> downhill acceleration!
-      const gDotN = -GRAVITY * n.y;
-      const gx = -gDotN * n.x;
-      const gy = -GRAVITY - gDotN * n.y;
-      const gz = -gDotN * n.z;
-      p.vel.x += gx * dt;
-      p.vel.y += gy * dt;
-      p.vel.z += gz * dt;
+      // 1. Project gravity cleanly onto slope tangent (amplified 1.22x for punchy alpine carving)
+      const effG = GRAVITY * 1.22;
+      const gDotN = -effG * n.y;
+      p.vel.x += -gDotN * n.x * dt;
+      p.vel.y += (-effG - gDotN * n.y) * dt;
+      p.vel.z += -gDotN * n.z * dt;
 
-      // Downjet while skiing on a downslope: extra normal force -> amplified downhill acceleration!
+      // 2. Downjet while skiing on a slope -> amplified downhill thrust into the bowl!
       if (wantsDownjet) {
         const downSlopeStrength = Math.sqrt(Math.max(0, 1 - n.y * n.y));
-        const extraDown = armor.downjetAccelDown + armor.downjetSlopeBoost;
+        const extraDown = armor.downjetAccelDown * 1.25 + armor.downjetSlopeBoost;
         const dDotN = -extraDown * n.y;
         p.vel.x += -dDotN * n.x * dt;
         p.vel.y += (-extraDown - dDotN * n.y) * dt;
         p.vel.z += -dDotN * n.z * dt;
 
-        // Also provide slight forward slope-hugging propulsion when carving a bowl
-        if (downSlopeStrength > 0.04) {
+        if (downSlopeStrength > 0.03) {
           const horizSpd = len2(p.vel.x, p.vel.z);
-          if (horizSpd > 2.0) {
-            const boost = armor.downjetSlopeBoost * 0.45 * downSlopeStrength * dt;
+          if (horizSpd > 1.5) {
+            const boost = armor.downjetSlopeBoost * 0.72 * downSlopeStrength * dt;
             p.vel.x += (p.vel.x / horizSpd) * boost;
             p.vel.z += (p.vel.z / horizSpd) * boost;
           }
         }
       }
 
-      // Smooth ski carving & gentle forward nudge when slow
+      // 3. Athletic speed-scaled ski carving (never sluggish at 250 km/h, never molasses at 0 km/h!)
       const hSpd = len2(p.vel.x, p.vel.z);
       if (wishLen > 0.01) {
-        if (hSpd < 16) {
-          p.vel.x += wishX * armor.skiCarveAccel * 1.15 * dt;
-          p.vel.z += wishZ * armor.skiCarveAccel * 1.15 * dt;
+        if (hSpd < 22) {
+          // Crisp low-speed ski skate push so you immediately glide out of spawn!
+          p.vel.x += wishX * 38.0 * dt;
+          p.vel.z += wishZ * 38.0 * dt;
         } else {
-          // Carving force steers smoothly without killing downhill momentum
+          // Speed-scaled lateral carving steers smoothly around wide bowls without killing momentum
           const vxHat = p.vel.x / hSpd;
           const vzHat = p.vel.z / hSpd;
           const fwdDot = wishX * vxHat + wishZ * vzHat;
           const latX = wishX - vxHat * fwdDot;
           const latZ = wishZ - vzHat * fwdDot;
-          p.vel.x += latX * armor.skiCarveAccel * dt;
-          p.vel.z += latZ * armor.skiCarveAccel * dt;
-          // Tiny forward push if holding W uphill/flat
-          if (fwdDot > 0 && hSpd < 28) {
-            p.vel.x += vxHat * fwdDot * 10.0 * dt;
-            p.vel.z += vzHat * fwdDot * 10.0 * dt;
+          const dynamicCarve = armor.skiCarveAccel + hSpd * 0.44;
+          p.vel.x += latX * dynamicCarve * dt;
+          p.vel.z += latZ * dynamicCarve * dt;
+          if (fwdDot > 0 && hSpd < 34) {
+            p.vel.x += vxHat * fwdDot * 16.0 * dt;
+            p.vel.z += vzHat * fwdDot * 16.0 * dt;
           }
         }
       }
 
-      // Redirect velocity cleanly along terrain tangent — pure centripetal normal force does ZERO work!
+      // 4. Redirect velocity along terrain tangent with 100% kinetic energy preservation!
       const vDotN = dot3(p.vel.x, p.vel.y, p.vel.z, n.x, n.y, n.z);
       if (vDotN < 0) {
         const speedBefore = len3(p.vel.x, p.vel.y, p.vel.z);
@@ -193,7 +194,7 @@ export function stepPlayerMovement(
       // === HIGH-TRACTION FOOT MOVEMENT ===
       const targetVx = wishX * armor.runSpeed;
       const targetVz = wishZ * armor.runSpeed;
-      const blend = Math.min(1, 9.5 * dt);
+      const blend = Math.min(1, 11.0 * dt);
       p.vel.x += (targetVx - p.vel.x) * blend;
       p.vel.z += (targetVz - p.vel.z) * blend;
       p.vel.y -= GRAVITY * dt;
@@ -203,31 +204,30 @@ export function stepPlayerMovement(
     p.vel.y -= GRAVITY * dt;
 
     if (wantsJet) {
-      // Classic Tribes jetpack lift + responsive directional thrust
-      p.vel.y += armor.jetAccelUp * dt;
+      // Balanced Tribes jetpack lift + strong forward/lateral steering
+      p.vel.y += armor.jetAccelUp * 0.92 * dt;
       if (wishLen > 0.01) {
-        p.vel.x += wishX * armor.jetAccelHoriz * dt;
-        p.vel.z += wishZ * armor.jetAccelHoriz * dt;
+        p.vel.x += wishX * armor.jetAccelHoriz * 1.28 * dt;
+        p.vel.z += wishZ * armor.jetAccelHoriz * 1.28 * dt;
       } else {
-        // Gentle forward pitch-assisted lift when jetting without WASD
-        p.vel.x += basis.fwdX * armor.jetAccelHoriz * 0.28 * dt;
-        p.vel.z += basis.fwdZ * armor.jetAccelHoriz * 0.28 * dt;
+        p.vel.x += basis.fwdX * armor.jetAccelHoriz * 0.4 * dt;
+        p.vel.z += basis.fwdZ * armor.jetAccelHoriz * 0.4 * dt;
       }
     } else if (wantsDownjet) {
-      // Legions-style active downward thruster: dive sharply into the next bowl!
-      p.vel.y -= armor.downjetAccelDown * dt;
+      // Legions-style active downward dive thruster into the next bowl!
+      p.vel.y -= armor.downjetAccelDown * 1.18 * dt;
       if (wishLen > 0.01) {
-        p.vel.x += wishX * armor.airControlAccel * 1.15 * dt;
-        p.vel.z += wishZ * armor.airControlAccel * 1.15 * dt;
+        p.vel.x += wishX * armor.airControlAccel * 1.65 * dt;
+        p.vel.z += wishZ * armor.airControlAccel * 1.65 * dt;
       }
     } else if (wishLen > 0.01) {
-      // Crisp Tribes air-strafe control
-      p.vel.x += wishX * armor.airControlAccel * dt;
-      p.vel.z += wishZ * armor.airControlAccel * dt;
+      // Responsive Tribes air-strafe control so landing on downslopes feels pinpoint accurate
+      p.vel.x += wishX * armor.airControlAccel * 1.55 * dt;
+      p.vel.z += wishZ * armor.airControlAccel * 1.55 * dt;
     }
   }
 
-  // Smooth aerodynamic drag above class soft speed ceiling (zero harsh wall-clamping!)
+  // Smooth aerodynamic drag above class soft speed ceiling
   const totalSpeed = len3(p.vel.x, p.vel.y, p.vel.z);
   if (totalSpeed > armor.skiMaxSoftSpeed) {
     const excess = totalSpeed - armor.skiMaxSoftSpeed;
@@ -236,8 +236,7 @@ export function stepPlayerMovement(
     p.vel.y *= dragFactor;
     p.vel.z *= dragFactor;
   } else if (totalSpeed > 5) {
-    // Tiny air drag
-    const micro = 1 - 0.008 * dt;
+    const micro = 1 - 0.005 * dt;
     p.vel.x *= micro;
     p.vel.z *= micro;
   }
@@ -284,17 +283,15 @@ export function stepPlayerMovement(
         const speedAfter = len3(p.vel.x, p.vel.y, p.vel.z);
         if (speedAfter > 0.5 && speedBefore > speedAfter) {
           if (wasGrounded) {
-            // Smooth continuous concave bowl carving preserves 100% tangential speed!
             const scale = speedBefore / speedAfter;
             p.vel.x *= scale;
             p.vel.y *= scale;
             p.vel.z *= scale;
           } else {
-            // Airborne touchdown converts downward plunge cleanly into downhill ski speed!
             const slopeTan = Math.sqrt(Math.max(0, 1 - newNormal.y * newNormal.y));
             const conversion = clamp(
-              0.84 + slopeTan * 0.45 + (wantsDownjet ? 0.14 : 0),
-              0.84,
+              0.86 + slopeTan * 0.45 + (wantsDownjet ? 0.14 : 0),
+              0.86,
               0.995,
             );
             const targetSpd = speedAfter + (speedBefore - speedAfter) * conversion;
@@ -312,7 +309,7 @@ export function stepPlayerMovement(
     }
   }
 
-  // Structure collisions (towers, flag stands, central spires)
+  // Structure collisions
   const boxRes = resolveStructureCollisions(
     p.pos,
     p.vel,

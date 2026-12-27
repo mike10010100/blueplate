@@ -1,5 +1,6 @@
 export type GameAction =
   | 'ski'
+  | 'toggleSki'
   | 'jet'
   | 'downjet'
   | 'jump'
@@ -20,6 +21,11 @@ export const GAME_ACTIONS: ReadonlyArray<{
   desc: string;
 }> = [
   { id: 'ski', label: 'HOLD TO SKI', desc: 'Frictionless bowl gliding (L1 / Space)' },
+  {
+    id: 'toggleSki',
+    label: 'TOGGLE AUTO-SKI',
+    desc: 'Click once to lock hover-skis on/off (L3 / Z)',
+  },
   { id: 'jet', label: 'JETPACK UP', desc: 'Vertical & directional thrust (L2 / RMB)' },
   {
     id: 'downjet',
@@ -27,6 +33,7 @@ export const GAME_ACTIONS: ReadonlyArray<{
     desc: 'Legions downward thrusters into bowls (R1 / Shift)',
   },
   { id: 'fire', label: 'FIRE WEAPON', desc: 'Spinfusor, Chaingun, Mortar, Sniper (R2 / LMB)' },
+  { id: 'jump', label: 'JUMP / HOP', desc: 'Hop off flat terrain into a bowl (✕ / C)' },
   {
     id: 'grenade',
     label: 'NITRON / GRENADE',
@@ -34,7 +41,6 @@ export const GAME_ACTIONS: ReadonlyArray<{
   },
   { id: 'pack', label: 'PACK ABILITY', desc: 'Thrust dash or Shield toggle (□ / Q)' },
   { id: 'swapWeapon', label: 'SWAP WEAPON', desc: 'Toggle Primary / Secondary weapon (△ / 1-2)' },
-  { id: 'jump', label: 'JUMP', desc: 'Hop off flat terrain into ski (✕ / Space)' },
   { id: 'throwFlag', label: 'PASS / THROW FLAG', desc: 'Midair CTF flag pass (D-Pad ↑ / F)' },
   {
     id: 'camera',
@@ -58,7 +64,7 @@ export type ButtonPromptStyle = 'auto' | 'playstation' | 'xbox' | 'nintendo' | '
 export type GamepadPresetId = 'tribes-bumper' | 'triggers-ski' | 'southpaw';
 
 export interface ControlBindings {
-  version: 1;
+  version: 2;
   keyboard: Record<GameAction, string[]>;
   gamepad: Record<GameAction, GamepadBinding[]>;
   gamepadDeadzone: number; // 0.04..0.32
@@ -66,13 +72,14 @@ export interface ControlBindings {
   mouseSensitivity: number; // 0.0008..0.005
   invertY: boolean;
   southpawSticks: boolean; // Swap Move <-> Look sticks
+  controllerAimAssist: boolean; // Subtle crosshair slowdown near airborne enemies
   buttonPromptStyle: ButtonPromptStyle;
   hapticsEnabled: boolean;
   hapticsIntensity: number; // 0..1
   triggerResistanceIntensity: number; // 0..1
 }
 
-const STORAGE_KEY = 'blueplate_controls_v1';
+const STORAGE_KEY = 'blueplate_controls_v2';
 
 export const GAMEPAD_PRESETS: ReadonlyArray<{
   id: GamepadPresetId;
@@ -81,29 +88,30 @@ export const GAMEPAD_PRESETS: ReadonlyArray<{
 }> = [
   {
     id: 'tribes-bumper',
-    label: 'BUMPER SKI (DEFAULT)',
-    summary: 'L1/✕ Ski · L2 Jet · R1 Downjet · R2 Fire · ○ Nitron · □ Pack · △ Swap',
+    label: 'CONSOLE FLOW (DEFAULT)',
+    summary: 'L1 Hold Ski · L3 Auto-Ski · L2 Jet · R1 Downjet · R2 Fire · ✕ Jump',
   },
   {
     id: 'triggers-ski',
     label: 'TRIGGER SKI',
-    summary: 'L2 Ski · L1 Jet · R1 Downjet · R2 Fire · ✕ Jump · ○ Nitron · △ Swap',
+    summary: 'L2 Hold Ski · L3 Auto-Ski · L1 Jet · R1 Downjet · R2 Fire · ✕ Jump',
   },
   {
     id: 'southpaw',
     label: 'SOUTHPAW STICKS',
-    summary: 'Right Stick Move · Left Stick Aim · L1 Ski · L2 Jet · R1 Downjet · R2 Fire',
+    summary: 'R-Stick Move · L-Stick Aim · L1 Ski · L3 Auto-Ski · L2 Jet · R1 Downjet',
   },
 ];
 
 export function createDefaultBindings(): ControlBindings {
   return {
-    version: 1,
+    version: 2,
     keyboard: {
       ski: ['Space'],
+      toggleSki: ['KeyZ'],
       jet: [], // Right Mouse Button handled natively in InputManager
       downjet: ['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight'],
-      jump: ['Space'],
+      jump: ['KeyC'], // Dedicated hop so Space-ski never accidentally hops off downslopes!
       fire: [], // Left Mouse Button handled natively in InputManager
       grenade: ['KeyG'],
       pack: ['KeyQ', 'KeyE'],
@@ -116,16 +124,11 @@ export function createDefaultBindings(): ControlBindings {
       vgsWoohoo: [],
     },
     gamepad: {
-      ski: [
-        { kind: 'button', index: 4 }, // L1 / LB (keep both thumbs on sticks!)
-        { kind: 'button', index: 0 }, // Cross / A
-      ],
+      ski: [{ kind: 'button', index: 4 }], // L1 / LB (keep thumbs on sticks!)
+      toggleSki: [{ kind: 'button', index: 10 }], // L3 / LS click toggles Auto-Ski effortlessly!
       jet: [{ kind: 'button', index: 6 }], // L2 / LT
-      downjet: [
-        { kind: 'button', index: 5 }, // R1 / RB
-        { kind: 'button', index: 10 }, // L3
-      ],
-      jump: [{ kind: 'button', index: 0 }], // Cross / A
+      downjet: [{ kind: 'button', index: 5 }], // R1 / RB
+      jump: [{ kind: 'button', index: 0 }], // Cross / A (dedicated Jump, zero conflict with Ski!)
       fire: [{ kind: 'button', index: 7 }], // R2 / RT
       grenade: [{ kind: 'button', index: 1 }], // Circle / B
       pack: [
@@ -143,11 +146,12 @@ export function createDefaultBindings(): ControlBindings {
       ],
       respawn: [{ kind: 'button', index: 8 }], // Create / View
     },
-    gamepadDeadzone: 0.12,
+    gamepadDeadzone: 0.11,
     lookSensitivity: 1.15,
     mouseSensitivity: 0.0021,
     invertY: false,
     southpawSticks: false,
+    controllerAimAssist: true,
     buttonPromptStyle: 'auto',
     hapticsEnabled: true,
     hapticsIntensity: 0.9,
@@ -168,10 +172,8 @@ export function applyGamepadPreset(
   if (presetId === 'triggers-ski') {
     next.gamepad.ski = [{ kind: 'button', index: 6 }]; // L2
     next.gamepad.jet = [{ kind: 'button', index: 4 }]; // L1
-    next.gamepad.downjet = [
-      { kind: 'button', index: 5 },
-      { kind: 'button', index: 10 },
-    ];
+    next.gamepad.downjet = [{ kind: 'button', index: 5 }]; // R1
+    next.gamepad.toggleSki = [{ kind: 'button', index: 10 }]; // L3
   } else if (presetId === 'southpaw') {
     next.southpawSticks = true;
   }
@@ -231,6 +233,9 @@ export function loadControlBindings(): ControlBindings {
     }
     if (typeof parsed.invertY === 'boolean') merged.invertY = parsed.invertY;
     if (typeof parsed.southpawSticks === 'boolean') merged.southpawSticks = parsed.southpawSticks;
+    if (typeof parsed.controllerAimAssist === 'boolean') {
+      merged.controllerAimAssist = parsed.controllerAimAssist;
+    }
     if (typeof parsed.hapticsEnabled === 'boolean') merged.hapticsEnabled = parsed.hapticsEnabled;
     if (typeof parsed.hapticsIntensity === 'number' && Number.isFinite(parsed.hapticsIntensity)) {
       merged.hapticsIntensity = Math.max(0, Math.min(1, parsed.hapticsIntensity));
@@ -415,13 +420,13 @@ export function isGamepadActionPressed(
 }
 
 /**
- * Radial stick deadzone + smooth dual-curve response for crisp FPS-Z aiming and ski carving.
+ * Radial stick deadzone + smooth response curve for fluid FPS-Z aiming and ski carving.
  */
 export function readRadialStick(
   rawX: number,
   rawY: number,
   deadzone: number,
-  curveExp = 1.65,
+  curveExp = 1.35,
 ): { x: number; y: number; mag: number } {
   const mag = Math.hypot(rawX, rawY);
   if (mag <= deadzone) return { x: 0, y: 0, mag: 0 };

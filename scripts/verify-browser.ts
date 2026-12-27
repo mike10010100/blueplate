@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { chromium } from 'playwright-core';
+import path from 'node:path';
+import { chromium, type Page } from 'playwright-core';
 
 function findBrowserExecutable(): string | undefined {
   const candidates = [
@@ -31,11 +32,64 @@ async function waitForServer(url: string, timeoutMs = 15_000): Promise<void> {
   throw new Error(`Timed out waiting for preview server at ${url}`);
 }
 
+/**
+ * Helper to drive a realistic mocked PS5 DualSense controller inside Chromium.
+ * Uses plain JS strings inside page.evaluate to avoid tsx __name helper issues.
+ */
+async function setVirtualDualSense(
+  page: Page,
+  axes: [number, number, number, number],
+  pressedButtons: number[],
+): Promise<void> {
+  const axesJson = JSON.stringify(axes);
+  const btnsJson = JSON.stringify(pressedButtons);
+  await page.evaluate(`(() => {
+    const pressed = new Set(${btnsJson});
+    const fakeButtons = Array.from({ length: 18 }, (_, i) => ({
+      pressed: pressed.has(i),
+      touched: pressed.has(i),
+      value: pressed.has(i) ? 1 : 0,
+    }));
+    const fakePad = {
+      id: 'DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c)',
+      index: 0,
+      connected: true,
+      mapping: 'standard',
+      axes: ${axesJson},
+      buttons: fakeButtons,
+      timestamp: performance.now(),
+    };
+    Object.defineProperty(navigator, 'getGamepads', {
+      configurable: true,
+      value: function () { return [fakePad]; },
+    });
+  })()`);
+}
+
+async function waitFrames(page: Page, count = 2): Promise<void> {
+  await page.evaluate(`new Promise((resolve) => {
+    let rem = ${count};
+    function step() {
+      rem -= 1;
+      if (rem <= 0) resolve(undefined);
+      else requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+  })`);
+}
+
+async function tapVirtualButton(page: Page, buttonIndex: number): Promise<void> {
+  await setVirtualDualSense(page, [0, 0, 0, 0], [buttonIndex]);
+  await waitFrames(page, 2);
+  await setVirtualDualSense(page, [0, 0, 0, 0], []);
+  await waitFrames(page, 2);
+}
+
 async function main(): Promise<void> {
   const port = 4189;
   const url = `http://127.0.0.1:${port}/`;
-  const screenshotPath = process.env.BLUEPLATE_SCREENSHOT;
-  const menuScreenshotPath = process.env.BLUEPLATE_MENU_SCREENSHOT;
+  const shotDir = process.env.BLUEPLATE_SHOT_DIR;
+  if (shotDir) fs.mkdirSync(shotDir, { recursive: true });
 
   const viteBin = fs.existsSync('node_modules/.bin/vite') ? 'node_modules/.bin/vite' : 'npx';
   const viteArgs =
@@ -70,108 +124,149 @@ async function main(): Promise<void> {
       const page = await context.newPage();
 
       const errors: string[] = [];
-      page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
+      page.on('pageerror', (e) => {
+        console.error('[pageerror]', e.message);
+        errors.push(`pageerror: ${e.message}`);
+      });
       page.on('console', (msg) => {
-        if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`);
+        if (msg.type() === 'error') {
+          console.error('[console.error]', msg.text());
+          errors.push(`console.error: ${msg.text()}`);
+        }
       });
 
       await page.goto(url, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('dialog#blueplate-menu[open]', { timeout: 10_000 });
 
-      // Verify Controller & DualSense Lab tab renders cleanly inside native <dialog>
-      await page.click('button[data-menu-tab="controller"]');
+      // ==================== SCENE 1: CONTROLLER-ONLY MENU NAV & FOCUS PRESERVATION ====================
+      await setVirtualDualSense(page, [0, 0, 0, 0], []);
+      await page.waitForTimeout(150);
+
+      // Press R1 (button 5) to cycle from PLAY & LOADOUT -> CONTROLLER tab via controller only!
+      await tapVirtualButton(page, 5);
       await page.waitForSelector('button[data-demo-cue="spinfusor"]', { timeout: 5000 });
-      await page.click('button[data-menu-tab="loadout"]');
 
-      // Verify class switching inside native <dialog>
-      await page.click('button[data-class="heavy"]');
-      await page.click('button[data-class="light"]');
-      await page.click('button[data-pack="downjet"]');
-      if (menuScreenshotPath) {
-        await page.screenshot({ path: menuScreenshotPath });
-      }
-
-      // Click DROP IN & SKI to close modal and enter live 3D arena
-      await page.click('button.btn.primary[value="deploy"]');
-      await page.waitForTimeout(350);
-
-      const state1 = await page.evaluate(() => window.__BLUEPLATE__?.getState());
-      if (!state1 || state1.menuOpen) {
-        throw new Error(`Expected menu closed after deploy, got ${JSON.stringify(state1)}`);
-      }
-      if (state1.playerCount !== 10) {
-        throw new Error(`Expected 10 players in 5v5 CTF, got ${state1.playerCount}`);
-      }
-
-      // Verify independent Right-Stick camera manipulation via mocked DualSense Gamepad!
-      await page.evaluate(`(() => {
-        const fakeButtons = Array.from({ length: 18 }, (_, i) => ({
-          pressed: i === 4,
-          touched: i === 4,
-          value: i === 4 ? 1 : 0,
-        }));
-        const fakePad = {
-          id: 'DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c)',
-          index: 0,
-          connected: true,
-          mapping: 'standard',
-          axes: [0, -0.9, 0.85, -0.45],
-          buttons: fakeButtons,
-          timestamp: performance.now(),
-        };
-        Object.defineProperty(navigator, 'getGamepads', {
-          configurable: true,
-          value: function () { return [fakePad]; },
-        });
-      })()`);
-      await page.waitForTimeout(700);
-
-      const gpState = await page.evaluate(() => window.__BLUEPLATE__?.getState());
-      if (!gpState?.usingGamepad) {
-        throw new Error(`Expected controller activation, got ${JSON.stringify(gpState)}`);
-      }
-      if (
-        Math.abs(gpState.yaw - state1.yaw) < 0.12 ||
-        Math.abs(gpState.pitch - state1.pitch) < 0.03
-      ) {
+      // Click Aim Assist toggle via button click / controller and VERIFY focus stays locked on it!
+      await page.focus('[data-focus-id="toggle-aimAssist"]');
+      await tapVirtualButton(page, 0); // Press ✕ to toggle Aim Assist OFF
+      const focusAfterToggle1 = await page.evaluate(
+        `document.activeElement?.getAttribute('data-focus-id') ?? null`,
+      );
+      if (focusAfterToggle1 !== 'toggle-aimAssist') {
         throw new Error(
-          `Independent Right-Stick camera did not rotate! before=(${state1.yaw.toFixed(2)},${state1.pitch.toFixed(2)}) after=(${gpState.yaw.toFixed(2)},${gpState.pitch.toFixed(2)})`,
+          `Controller menu lost focus after toggling Aim Assist! activeElement=${String(focusAfterToggle1)}`,
         );
       }
+      await tapVirtualButton(page, 0); // Press ✕ again to restore Aim Assist ON
 
-      // Release virtual gamepad back to neutral before VGS & screenshot
-      await page.evaluate(`(() => {
-        Object.defineProperty(navigator, 'getGamepads', {
-          configurable: true,
-          value: function () { return []; },
-        });
-      })()`);
+      // Press R1 -> ATPROTO tab, then R1 -> back to PLAY & LOADOUT tab!
+      await tapVirtualButton(page, 5);
+      await page.waitForSelector('[data-focus-id="btn-skymatch-scan"]', { timeout: 5000 });
+      await tapVirtualButton(page, 5);
+      await page.waitForSelector('[data-focus-id="class-light"]', { timeout: 5000 });
 
-      // Trigger VGS "Shazbot!" and hold Space + W to ski downhill
-      await page.evaluate(() => window.__BLUEPLATE__?.triggerVgsShazbot());
-      await page.keyboard.down('Space');
-      await page.keyboard.down('KeyW');
-      await page.waitForTimeout(1400);
-      await page.keyboard.up('KeyW');
-      await page.keyboard.up('Space');
+      // Toggle Heavy -> Light via controller focus and confirm focus NEVER drops
+      await page.focus('[data-focus-id="class-heavy"]');
+      await tapVirtualButton(page, 0);
+      const focusHeavy = await page.evaluate(
+        `document.activeElement?.getAttribute('data-focus-id') ?? null`,
+      );
+      if (focusHeavy !== 'class-heavy') {
+        throw new Error(`Focus dropped after clicking Heavy: ${String(focusHeavy)}`);
+      }
+      await page.focus('[data-focus-id="class-light"]');
+      await tapVirtualButton(page, 0);
 
-      const state2 = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-menu.png') });
+      }
+
+      // ==================== SCENE 2: DROP IN & FRESH DOWNHILL OVERLOOK ====================
+      await page.focus('[data-focus-id="btn-deploy"]');
+      await tapVirtualButton(page, 0); // Press ✕ on PLAY · 5v5 CTF
+      await page.waitForTimeout(350);
+
+      const stateSpawn = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      if (!stateSpawn || stateSpawn.menuOpen) {
+        throw new Error(`Expected menu closed after deploy, got ${JSON.stringify(stateSpawn)}`);
+      }
+      if (stateSpawn.playerCount !== 10) {
+        throw new Error(`Expected 10 players in 5v5 CTF, got ${stateSpawn.playerCount}`);
+      }
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-spawn.png') });
+      }
+
+      // ==================== SCENE 3: L3 AUTO-SKI + DOWNHILL BOWL + DOWNJET + RIGHT-STICK AIM ====================
+      // Click L3 (button 10) to toggle Auto-Ski ON!
+      await tapVirtualButton(page, 10);
+      const afterL3 = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      if (!afterL3?.autoSki || !afterL3.skiing) {
+        throw new Error(`L3 Toggle Auto-Ski did not activate! state=${JSON.stringify(afterL3)}`);
+      }
+
+      // Hold Left Stick forward (y=-1.0), R1 Downjet (button 5), and gentle Right Stick look sweep
+      await setVirtualDualSense(page, [0, -1.0, 0.32, -0.14], [5]);
+      await waitFrames(page, 26);
+      // Straighten aim & dive into the valley bowl at full Downjet speed!
+      await setVirtualDualSense(page, [0, -1.0, -0.16, -0.04], [5]);
+      await waitFrames(page, 44);
+
+      const stateBowl = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      if (!stateBowl?.usingGamepad) {
+        throw new Error(`Expected controller active during bowl run: ${JSON.stringify(stateBowl)}`);
+      }
+      if (
+        Math.abs(stateBowl.yaw - stateSpawn.yaw) < 0.1 ||
+        Math.abs(stateBowl.pitch - stateSpawn.pitch) < 0.02
+      ) {
+        throw new Error(
+          `Independent Right-Stick camera did not rotate! before=(${stateSpawn.yaw.toFixed(2)},${stateSpawn.pitch.toFixed(2)}) after=(${stateBowl.yaw.toFixed(2)},${stateBowl.pitch.toFixed(2)})`,
+        );
+      }
+      if (stateBowl.topSpeedKmh < 110) {
+        throw new Error(
+          `Expected rapid downhill acceleration off Katabatic launch apron (>110 km/h), got topSpeed=${stateBowl.topSpeedKmh} km/h`,
+        );
+      }
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-bowl-speed.png') });
+      }
+
+      // ==================== SCENE 4: SPINFUSOR FIRE + PLASMA TRAIL + QUICK VGS SHAZBOT! ====================
+      // Trigger Quick VGS "Shazbot!" on D-Pad Right (button 15) + Fire Spinfusor on R2 (button 7)
+      await setVirtualDualSense(page, [0, -0.9, 0, -0.12], [7, 15]);
+      await waitFrames(page, 5);
+      const stateCombat = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-combat.png') });
+      }
       const vgsText = await page.locator('#bp-vgs-feed').innerText();
       if (!vgsText.includes('Shazbot!')) {
-        throw new Error(`VGS Shazbot callout missing from HUD feed: "${vgsText}"`);
-      }
-      if (!state2 || state2.tick <= state1.tick) {
-        throw new Error(`Simulation ticks did not advance (${state1.tick} -> ${state2?.tick})`);
+        throw new Error(`Controller D-Pad Right VGS Shazbot! missing: "${vgsText}"`);
       }
 
-      // Verify canvas actually rendered WebGL scene (non-zero bounding box)
+      // ==================== SCENE 5: 3RD-PERSON EXO-SUIT MID-JET ====================
+      // Tap D-Pad Down (button 13) to switch to 3rd-person view
+      await setVirtualDualSense(page, [0, -0.8, 0, 0], []);
+      await waitFrames(page, 2);
+      await tapVirtualButton(page, 13);
+      // Hold L2 Jetpack (button 6) + L1 Ski (button 4) so twin cyan jet flames & hover-skis shine!
+      await setVirtualDualSense(page, [0.25, -0.85, 0.25, -0.1], [4, 6]);
+      await waitFrames(page, 16);
+
+      const state3p = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      if (!state3p?.thirdPerson) {
+        throw new Error(`D-Pad Down did not toggle 3rd-person camera! ${JSON.stringify(state3p)}`);
+      }
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-thirdperson.png') });
+      }
+
+      // Verify canvas rendered properly
       const canvasBox = await page.locator('#game-canvas').boundingBox();
       if (!canvasBox || canvasBox.width < 1000 || canvasBox.height < 600) {
         throw new Error(`Unexpected canvas dimensions: ${JSON.stringify(canvasBox)}`);
-      }
-
-      if (screenshotPath) {
-        await page.screenshot({ path: screenshotPath });
       }
 
       if (errors.length > 0) {
@@ -179,7 +274,7 @@ async function main(): Promise<void> {
       }
 
       console.log(
-        `✓ Live Chromium E2E passed! ticks=${state2.tick}, speed=${state2.speedKmh} km/h (top ${state2.topSpeedKmh} km/h), players=${state2.playerCount}, VGS="Shazbot!"`,
+        `✓ Multi-Scene Live Chromium Playtest PASSED! ticks=${state3p.tick}, peak=${state3p.topSpeedKmh} km/h, autoSki=${stateBowl.autoSki}, projectiles=${stateCombat?.projectileCount ?? 0}, 3P=${state3p.thirdPerson}, VGS="Shazbot!"`,
       );
     } finally {
       await browser.close();

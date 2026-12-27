@@ -21,9 +21,10 @@ export interface InputCallbacks {
 }
 
 /**
- * Compute smooth dual-zone Right-Stick FPS camera angular velocities (rad/s):
- * - Inner 0..82% deflection: silky precision curve for tracking midair Blue Plates
- * - Outer 82..100% deflection: smooth turn-boost ramp so you can whip 180° for disc-jumps!
+ * Smooth modern console FPS Right-Stick camera angular velocities (rad/s):
+ * - Fluid 1.35 response exponent across the full sweep (zero sluggish dead-zone feel)
+ * - Gentle outer edge acceleration past 85% deflection (up to 1.38x) for snappy 180° disc-jumps
+ * - Optional gentle aimSlowdown (0.65..1.0) when crosshair glides near an airborne target
  */
 export function computeRightStickLookRates(
   rawX: number,
@@ -31,17 +32,17 @@ export function computeRightStickLookRates(
   deadzone: number,
   lookSensitivity: number,
   invertY: boolean,
+  aimSlowdown = 1.0,
 ): { yawRate: number; pitchRate: number; active: boolean } {
-  const stick = readRadialStick(rawX, rawY, deadzone, 1.85);
+  const stick = readRadialStick(rawX, rawY, deadzone, 1.35);
   if (stick.mag <= 0.0001) return { yawRate: 0, pitchRate: 0, active: false };
 
-  // Outer peg turn-boost ramp (above 82% stick magnitude -> up to 1.85x yaw spin rate)
   const rawMag = Math.min(1, Math.hypot(rawX, rawY));
-  const boostZone = clamp((rawMag - 0.82) / 0.18, 0, 1);
-  const outerBoost = 1 + boostZone * boostZone * 0.85;
+  const boostZone = clamp((rawMag - 0.85) / 0.15, 0, 1);
+  const outerBoost = 1 + boostZone * boostZone * 0.38;
 
-  const baseYawSpeed = 2.45 * lookSensitivity;
-  const basePitchSpeed = 1.75 * lookSensitivity;
+  const baseYawSpeed = 3.1 * lookSensitivity * aimSlowdown;
+  const basePitchSpeed = 2.15 * lookSensitivity * aimSlowdown;
   const ySign = invertY ? 1 : -1;
 
   return {
@@ -54,7 +55,8 @@ export function computeRightStickLookRates(
 /**
  * Unified FPS-Z Input Manager:
  * - Full Mouse (Pointer Lock) + Keyboard with custom remapping
- * - Full Independent Twin-Stick Gamepad (Left Stick move/carve + Right Stick independent dual-zone 3D camera!)
+ * - Full Independent Twin-Stick Gamepad (Left Stick move/carve + Right Stick independent 3D camera!)
+ * - L3 / Z Toggle Auto-Ski alongside L1 / Space Hold-to-Ski
  * - Zero pointer-lock requirement when playing on controller
  * - Auto-detected PlayStation / Xbox / Nintendo prompts & menu-transition button guard
  */
@@ -70,6 +72,7 @@ export class InputManager {
   private menuOpen = true;
   private suspendedForRemap = false;
   private usingGamepad = false;
+  private autoSkiActive = false;
   private menuGuardUntilMs = 0;
 
   yaw = 0;
@@ -82,6 +85,7 @@ export class InputManager {
   private pendingThrowFlag = false;
 
   // Gamepad edge-trigger trackers
+  private prevPadToggleSki = false;
   private prevPadJump = false;
   private prevPadGrenade = false;
   private prevPadPack = false;
@@ -108,6 +112,14 @@ export class InputManager {
     saveControlBindings(next);
   }
 
+  isAutoSkiActive(): boolean {
+    return this.autoSkiActive;
+  }
+
+  resetAutoSki(): void {
+    this.autoSkiActive = false;
+  }
+
   setSuspendedForRemap(suspended: boolean): void {
     this.suspendedForRemap = suspended;
     if (suspended) {
@@ -130,7 +142,6 @@ export class InputManager {
         document.exitPointerLock();
       }
     } else if (wasOpen) {
-      // Brief guard so confirming "DROP IN & SKI" with Cross/A doesn't fire/jump on frame 1!
       this.menuGuardUntilMs = performance.now() + 240;
       this.syncPadEdges();
     }
@@ -173,6 +184,7 @@ export class InputManager {
     if (!pad) return;
     const dz = this.bindings.gamepadDeadzone;
     const g = this.bindings.gamepad;
+    this.prevPadToggleSki = isGamepadActionPressed(pad, g.toggleSki, dz);
     this.prevPadJump = isGamepadActionPressed(pad, g.jump, dz);
     this.prevPadGrenade = isGamepadActionPressed(pad, g.grenade, dz);
     this.prevPadPack = isGamepadActionPressed(pad, g.pack, dz);
@@ -199,10 +211,10 @@ export class InputManager {
   }
 
   /**
-   * Poll independent twin-stick camera & gamepad inputs once per render frame (`frameDt`),
+   * Poll independent twin-stick camera & gamepad actions once per render frame (`frameDt`),
    * updating `this.yaw` and `this.pitch` smoothly at display refresh rate!
    */
-  pollGamepadCameraAndActions(frameDt: number, nowMs = performance.now()): void {
+  pollGamepadCameraAndActions(frameDt: number, nowMs = performance.now(), aimSlowdown = 1.0): void {
     if (this.suspendedForRemap) return;
     const pad = this.getPrimaryGamepad();
     if (!pad) return;
@@ -210,7 +222,6 @@ export class InputManager {
     const dz = this.bindings.gamepadDeadzone;
     const g = this.bindings.gamepad;
 
-    // Even when menu is closed, allow Options / DualSense Touchpad to open menu immediately
     const curMenu = isGamepadActionPressed(pad, g.menu, dz);
     if (!this.menuOpen && curMenu && !this.prevPadMenu && nowMs >= this.menuGuardUntilMs) {
       this.usingGamepad = true;
@@ -231,6 +242,7 @@ export class InputManager {
       dz,
       this.bindings.lookSensitivity,
       this.bindings.invertY,
+      aimSlowdown,
     );
     if (look.active) {
       this.usingGamepad = true;
@@ -240,6 +252,7 @@ export class InputManager {
 
     const guarded = nowMs < this.menuGuardUntilMs;
 
+    const curToggleSki = isGamepadActionPressed(pad, g.toggleSki, dz);
     const curJump = isGamepadActionPressed(pad, g.jump, dz);
     const curGrenade = isGamepadActionPressed(pad, g.grenade, dz);
     const curPack = isGamepadActionPressed(pad, g.pack, dz);
@@ -251,6 +264,10 @@ export class InputManager {
     const curWoohoo = isGamepadActionPressed(pad, g.vgsWoohoo, dz);
 
     if (!guarded) {
+      if (curToggleSki && !this.prevPadToggleSki) {
+        this.usingGamepad = true;
+        this.autoSkiActive = !this.autoSkiActive;
+      }
       if (curJump && !this.prevPadJump) {
         this.usingGamepad = true;
         this.pendingJump = true;
@@ -277,6 +294,7 @@ export class InputManager {
       }
       if (curRespawn && !this.prevPadRespawn) {
         this.usingGamepad = true;
+        this.autoSkiActive = false;
         this.callbacks.onQuickRespawn();
       }
       if (curShazbot && !this.prevPadShazbot) {
@@ -289,6 +307,7 @@ export class InputManager {
       }
     }
 
+    this.prevPadToggleSki = curToggleSki;
     this.prevPadJump = curJump;
     this.prevPadGrenade = curGrenade;
     this.prevPadPack = curPack;
@@ -308,7 +327,7 @@ export class InputManager {
       (this.keys.has('KeyD') || this.keys.has('ArrowRight') ? 1 : 0) -
       (this.keys.has('KeyA') || this.keys.has('ArrowLeft') ? 1 : 0);
 
-    let ski = this.isKeyActionDown('ski');
+    let ski = this.isKeyActionDown('ski') || this.autoSkiActive;
     let jet = this.mouseRight || this.isKeyActionDown('jet');
     let downjet = this.isKeyActionDown('downjet');
     let fire = this.mouseLeft || this.isKeyActionDown('fire');
@@ -324,7 +343,7 @@ export class InputManager {
         pad.axes[moveXAxis] ?? 0,
         pad.axes[moveYAxis] ?? 0,
         dz,
-        1.35,
+        1.25,
       );
       if (moveStick.mag > 0.01) {
         this.usingGamepad = true;
@@ -462,12 +481,16 @@ export class InputManager {
       if (!e.repeat) {
         if (e.code === 'Digit1') this.weaponSlot = 0;
         if (e.code === 'Digit2') this.weaponSlot = 1;
+        if (this.isKeyBound('toggleSki', e.code)) this.autoSkiActive = !this.autoSkiActive;
         if (this.isKeyBound('swapWeapon', e.code)) this.weaponSlot = this.weaponSlot === 0 ? 1 : 0;
         if (this.isKeyBound('grenade', e.code)) this.pendingGrenade = true;
         if (this.isKeyBound('pack', e.code)) this.pendingPack = true;
         if (this.isKeyBound('throwFlag', e.code)) this.pendingThrowFlag = true;
         if (this.isKeyBound('camera', e.code)) this.callbacks.onToggleCamera();
-        if (this.isKeyBound('respawn', e.code)) this.callbacks.onQuickRespawn();
+        if (this.isKeyBound('respawn', e.code)) {
+          this.autoSkiActive = false;
+          this.callbacks.onQuickRespawn();
+        }
         if (this.isKeyBound('jump', e.code)) this.pendingJump = true;
       }
 

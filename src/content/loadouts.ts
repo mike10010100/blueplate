@@ -205,7 +205,7 @@ export const GRENADES: Record<GrenadeId, GrenadeSpec> = {
 export const PACK_LABELS: Record<PackId, { name: string; desc: string }> = {
   downjet: {
     name: 'Downjet Pack',
-    desc: 'Legions-style downward thrusters (Ctrl/C) — slam into bowls for massive ski acceleration!',
+    desc: 'Legions-style downward thrusters (R1 / Shift) — slam into bowls for massive ski acceleration!',
   },
   energy: {
     name: 'Energy Pack',
@@ -213,11 +213,11 @@ export const PACK_LABELS: Record<PackId, { name: string; desc: string }> = {
   },
   thrust: {
     name: 'Thrust Pack',
-    desc: 'Press Q/E for an instant +30 m/s directional velocity burst (flag chasing & quick caps).',
+    desc: 'Press □ / Q for an instant +30 m/s directional velocity burst (flag chasing & quick caps).',
   },
   shield: {
     name: 'Shield Pack',
-    desc: 'Toggle (Q/E) to deflect 60% of incoming damage into your energy pool.',
+    desc: 'Toggle (□ / Q) to deflect 60% of incoming damage into your energy pool.',
   },
 };
 

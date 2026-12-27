@@ -6,14 +6,31 @@ import { GameWorld } from '../src/sim/world';
 import { VgsController } from '../src/ui/vgs';
 
 describe('blueplate 120 Hz skiing, downjet, and impulse physics', () => {
+  it('accelerates immediately off the Katabatic launch apron out of spawn (>140 km/h in 3s)', () => {
+    const world = new GameWorld({ mode: 'sandbox', humanClass: 'light', humanPack: 'downjet' });
+    const h = world.getHuman();
+    const inp = neutralInput(h.yaw, -0.06);
+    inp.ski = true;
+    inp.moveForward = 1;
+
+    let peakKmh = 0;
+    for (let i = 0; i < 360; i++) {
+      world.step(inp, SIM_DT);
+      const kmh = len3(h.vel.x, h.vel.y, h.vel.z) * MS_TO_KMH;
+      if (kmh > peakKmh) peakKmh = kmh;
+    }
+
+    expect(peakKmh).toBeGreaterThan(140);
+  });
+
   it('accelerates smoothly downhill into Katabatic Spire bowl while skiing', () => {
     const world = new GameWorld({ mode: 'sandbox', humanClass: 'light', humanPack: 'downjet' });
     const h = world.getHuman();
-    // Place on the high west lip descending into the X=-175 speed bowl
-    h.pos = { x: -115, y: KATABATIC_SPIRE.heightAt(-115, 220) + 1.5, z: 220 };
-    h.vel = { x: -12, y: 0, z: -18 };
+    // Place on the high west crag ridge descending into the X=-170 flank U-bowl
+    h.pos = { x: -92, y: KATABATIC_SPIRE.heightAt(-92, 40) + 1.5, z: 40 };
+    h.vel = { x: -16, y: 0, z: -14 };
 
-    const inp = neutralInput(0.45, -0.1);
+    const inp = neutralInput(0.75, -0.1);
     inp.ski = true;
     inp.moveForward = 1;
 

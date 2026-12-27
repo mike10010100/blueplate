@@ -26,34 +26,44 @@ import { computeRightStickLookRates } from '../src/input/inputManager';
 import { GameWorld } from '../src/sim/world';
 
 describe('BLUEPLATE controller bindings & independent twin-stick camera', () => {
-  it('applies radial deadzone and dual-zone Right-Stick turn boost for independent FPS aim', () => {
+  it('applies radial deadzone, smooth FPS Right-Stick curve, and gentle aim-assist slowdown', () => {
     // Inside deadzone -> zero camera drift
-    expect(computeRightStickLookRates(0.05, -0.05, 0.12, 1.0, false).active).toBe(false);
+    expect(computeRightStickLookRates(0.05, -0.05, 0.11, 1.0, false).active).toBe(false);
 
-    // Precision inner zone vs outer peg turn boost (180° disc-jump flick!)
-    const inner = computeRightStickLookRates(0.55, 0, 0.12, 1.0, false);
-    const outer = computeRightStickLookRates(1.0, 0, 0.12, 1.0, false);
+    // Smooth mid-range responsiveness + outer peg turn ramp (180° disc-jump turn!)
+    const inner = computeRightStickLookRates(0.55, 0, 0.11, 1.0, false);
+    const outer = computeRightStickLookRates(1.0, 0, 0.11, 1.0, false);
     expect(inner.active).toBe(true);
     expect(inner.yawRate).toBeLessThan(0); // Push right -> turn right (-yaw)
-    expect(Math.abs(outer.yawRate)).toBeGreaterThan(Math.abs(inner.yawRate) * 3.0);
+    expect(Math.abs(inner.yawRate)).toBeGreaterThan(1.0); // Fluid mid-tilt (never sluggish!)
+    expect(Math.abs(outer.yawRate)).toBeGreaterThan(Math.abs(inner.yawRate) * 2.5);
+
+    // Gentle aim-assist slowdown scales look rate cleanly without hijacking aim
+    const assisted = computeRightStickLookRates(0.55, 0, 0.11, 1.0, false, 0.65);
+    expect(Math.abs(assisted.yawRate)).toBeCloseTo(Math.abs(inner.yawRate) * 0.65, 3);
 
     // Invert Y flips pitch sign cleanly
-    const normUp = computeRightStickLookRates(0, -0.7, 0.12, 1.0, false);
-    const invUp = computeRightStickLookRates(0, -0.7, 0.12, 1.0, true);
+    const normUp = computeRightStickLookRates(0, -0.7, 0.11, 1.0, false);
+    const invUp = computeRightStickLookRates(0, -0.7, 0.11, 1.0, true);
     expect(normUp.pitchRate).toBeGreaterThan(0);
     expect(invUp.pitchRate).toBeLessThan(0);
 
     // Radial deadzone preserves clean unit vector magnitude
-    const stick = readRadialStick(0.8, 0.6, 0.12, 1.0);
+    const stick = readRadialStick(0.8, 0.6, 0.11, 1.0);
     expect(stick.mag).toBeCloseTo(1, 2);
   });
 
-  it('supports Bumper Ski, Trigger Ski, and Southpaw presets + auto glyph families', () => {
+  it('supports Console Flow (L3 Auto-Ski + non-conflicting Jump), Trigger Ski, and Southpaw presets', () => {
     const def = createDefaultBindings();
-    expect(def.gamepad.ski[0]).toEqual({ kind: 'button', index: 4 }); // L1
+    expect(def.gamepad.ski).toEqual([{ kind: 'button', index: 4 }]); // L1 only (no ✕ collision!)
+    expect(def.gamepad.toggleSki).toEqual([{ kind: 'button', index: 10 }]); // L3 Auto-Ski
+    expect(def.gamepad.jump).toEqual([{ kind: 'button', index: 0 }]); // ✕ dedicated Jump
     expect(def.gamepad.jet[0]).toEqual({ kind: 'button', index: 6 }); // L2
     expect(def.gamepad.downjet[0]).toEqual({ kind: 'button', index: 5 }); // R1
     expect(def.gamepad.fire[0]).toEqual({ kind: 'button', index: 7 }); // R2
+    expect(def.keyboard.ski).toEqual(['Space']);
+    expect(def.keyboard.jump).toEqual(['KeyC']); // Zero Space collision!
+    expect(def.controllerAimAssist).toBe(true);
 
     const trig = applyGamepadPreset(def, 'triggers-ski');
     expect(trig.gamepad.ski[0]).toEqual({ kind: 'button', index: 6 }); // L2

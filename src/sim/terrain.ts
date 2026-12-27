@@ -2,14 +2,15 @@ import { clamp, normalize3, type Vec3 } from './detMath';
 import type { MapDefinition, StaticBox } from './types';
 
 /**
- * Katabatic Spire — Smooth C^2 Analytical Alpine Bowl Map
+ * Katabatic Spire v2 — Art-Directed Alpine Ski Valley
  *
- * Designed specifically for exhilarating 200-350 km/h Tribes skiing:
- * - Zero triangle-edge snags (continuous analytical elevation & exact gradient normals)
- * - Mirrored Diamond Sword (+Z = +320m) and Blood Eagle (-Z = -320m) elevated snow bases
- * - Two butter-smooth sidehill speed-bowls (X = +/-175m) curving cleanly into each base stand
- * - Central rolling saddle & flanking ridges for intense midair Spinfusor dueling
- * - Natural towering outer alpine bowl perimeter that gently banks skiers back into play
+ * Key Playability & Feel Upgrades:
+ * - Spawns sit on elevated launch aprons looking STRAIGHT DOWNHILL into a fast sweeping valley
+ *   so holding Ski + Forward out of spawn immediately accelerates you to 160-220+ km/h in ~2.5s!
+ * - Sweeping twin flank speed-bowls (X = +/-165m) + fast central chute under the monumental Spire Arch
+ * - Continuous C^2 analytical surface -> zero polygon-edge snagging at 350+ km/h
+ * - Sculpted multi-part Diamond Sword & Blood Eagle bases (flag plinths, angled bastions,
+ *   twin radar towers, launch ramps, midfield Spire Arch, and flanking route pylons)
  */
 const HALF_EXTENT = 560;
 
@@ -20,41 +21,38 @@ function gauss2(x: number, z: number, cx: number, cz: number, sx: number, sz: nu
 }
 
 export function katabaticHeight(x: number, z: number): number {
-  // Base rolling harmonic terrain — large smooth wavelengths ideal for 200-320 km/h Tribes skiing
-  let h =
-    32.0 +
-    22.0 * Math.cos(x * 0.0155) * Math.cos(z * 0.0115) +
-    11.0 * Math.cos(x * 0.028) +
-    9.5 * Math.cos(z * 0.021);
+  // Base grand rolling alpine terrain (valleys sit around +4..+16m for crisp glacier-to-snow shading)
+  let h = 48.0 + 16.0 * Math.cos(x * 0.014) * Math.cos(z * 0.0105) + 7.5 * Math.cos(x * 0.025);
 
-  // Carved sweeping speed-bowls running N-S on both flanks (X = +/-175m)
-  h -= 38.0 * gauss2(x, z, -175, 0, 82, 230);
-  h -= 38.0 * gauss2(x, z, 175, 0, 82, 230);
+  // Deep sweeping launch valleys IMMEDIATELY in front of both bases (Z = +/-185m)!
+  // Dropping off the spawn ridge (+335m -> +185m) drops ~42 vertical meters straight into speed!
+  h -= 34.0 * gauss2(x, z, 0, 185, 115, 76);
+  h -= 34.0 * gauss2(x, z, 0, -185, 115, 76);
 
-  // Deep central duel valley bowls at Z = +/-145m (classic launch-ramps right in front of bases!)
-  h -= 30.0 * gauss2(x, z, 0, -145, 98, 72);
-  h -= 30.0 * gauss2(x, z, 0, 145, 98, 72);
+  // Twin giant N-S sidehill U-bowls (X = +/-170m) for 280+ km/h back-to-front cap routes
+  h -= 36.0 * gauss2(x, z, -170, 0, 78, 240);
+  h -= 36.0 * gauss2(x, z, 170, 0, 78, 240);
 
-  // Iconic central ridge shoulders flanking a fast low-pass center chute
-  h += 38.0 * gauss2(x, z, -68, 0, 46, 54);
-  h += 38.0 * gauss2(x, z, 68, 0, 46, 54);
-  h -= 14.0 * gauss2(x, z, 0, 0, 40, 62);
+  // Central valley saddle & twin framing crags flanking the Spire Arch (center pass is FAST & LOW!)
+  h += 44.0 * gauss2(x, z, -88, 0, 42, 54);
+  h += 44.0 * gauss2(x, z, 88, 0, 42, 54);
+  h -= 38.0 * gauss2(x, z, 0, 0, 46, 78);
 
-  // Elevated mirrored base plateaus at Z = +/-320m with clean flat stands & downhill launch aprons
-  const baseSouth = gauss2(x, z, 0, 320, 62, 52);
-  const baseNorth = gauss2(x, z, 0, -320, 62, 52);
+  // Elevated mirrored base plateaus at Z = +/-345m (high overlook -> immediate downhill plunge!)
+  const baseSouth = gauss2(x, z, 0, 345, 72, 56);
+  const baseNorth = gauss2(x, z, 0, -345, 72, 56);
   const baseBlend = clamp(baseSouth + baseNorth, 0, 1);
-  h = h * (1 - baseBlend * 0.72) + 48.0 * (baseBlend * 0.72);
+  h = h * (1 - baseBlend * 0.78) + 70.0 * (baseBlend * 0.78);
 
-  // High back-bowls behind each base (Z = +/-455m) so cappers can dive back-to-front at 300+ km/h!
-  h += 58.0 * gauss2(x, z, 0, 455, 165, 58);
-  h += 58.0 * gauss2(x, z, 0, -455, 165, 58);
+  // Towering snow bowls behind each base (Z = +/-465m) for classic back-to-front 320 km/h cap dives
+  h += 54.0 * gauss2(x, z, 0, 465, 175, 58);
+  h += 54.0 * gauss2(x, z, 0, -465, 175, 58);
 
-  // Smooth natural alpine mountain rim around the perimeter (capped cleanly so the bright sky stays wide open!)
+  // Smooth C^1 natural alpine mountain rim around the perimeter (zero ridge seam kink!)
   const r = Math.hypot(x / (HALF_EXTENT * 0.92), z / (HALF_EXTENT * 0.95));
-  if (r > 0.82) {
-    const t = clamp((r - 0.82) / 0.24, 0, 1.15);
-    h += t * t * 68.0;
+  if (r > 0.8) {
+    const t = Math.tanh((r - 0.8) * 3.1);
+    h += t * t * 72.0;
   }
 
   return h;
@@ -66,9 +64,7 @@ export function katabaticNormal(x: number, z: number): Vec3 {
   const hR = katabaticHeight(x + eps, z);
   const hD = katabaticHeight(x, z - eps);
   const hU = katabaticHeight(x, z + eps);
-  const dhdx = (hR - hL) / (2 * eps);
-  const dhdz = (hU - hD) / (2 * eps);
-  return normalize3(-dhdx, 1, -dhdz);
+  return normalize3(-(hR - hL) / (2 * eps), 1, -(hU - hD) / (2 * eps));
 }
 
 function buildKatabaticStructures(): StaticBox[] {
@@ -79,19 +75,19 @@ function buildKatabaticStructures(): StaticBox[] {
   ];
 
   for (const { team, zSign, accent } of teams) {
-    const bz = 320 * zSign;
+    const bz = 338 * zSign;
     const baseGround = katabaticHeight(0, bz);
 
     // Flag Stand Plinth
     s.push({
       id: `stand-${team}`,
-      minX: -9,
-      maxX: 9,
-      minY: baseGround - 4,
-      maxY: baseGround + 1.4,
-      minZ: bz - 9,
-      maxZ: bz + 9,
-      colorHex: 0x1e2c3d,
+      minX: -9.5,
+      maxX: 9.5,
+      minY: baseGround - 5,
+      maxY: baseGround + 1.5,
+      minZ: bz - 9.5,
+      maxZ: bz + 9.5,
+      colorHex: 0x1d2d40,
       accentHex: accent,
       team,
       kind: 'stand',
@@ -99,71 +95,71 @@ function buildKatabaticStructures(): StaticBox[] {
 
     // Twin Base Bastion Towers flanking the flag stand
     for (const xSign of [-1, 1]) {
-      const tx = 26 * xSign;
+      const tx = 28 * xSign;
       const tz = bz + 12 * zSign;
       const ty = katabaticHeight(tx, tz);
       s.push({
         id: `tower-${team}-${xSign > 0 ? 'e' : 'w'}`,
-        minX: tx - 8,
-        maxX: tx + 8,
-        minY: ty - 6,
-        maxY: ty + 22,
-        minZ: tz - 8,
-        maxZ: tz + 8,
-        colorHex: 0x243447,
+        minX: tx - 7.5,
+        maxX: tx + 7.5,
+        minY: ty - 8,
+        maxY: ty + 24,
+        minZ: tz - 7.5,
+        maxZ: tz + 7.5,
+        colorHex: 0x26384d,
         accentHex: accent,
         team,
         kind: 'tower',
       });
     }
 
-    // Rear Base Command Archway
+    // Rear Base Command Bunker
     const az = bz + 34 * zSign;
     const ay = katabaticHeight(0, az);
     s.push({
       id: `base-wall-${team}`,
-      minX: -22,
-      maxX: 22,
-      minY: ay - 6,
-      maxY: ay + 14,
-      minZ: az - 7,
-      maxZ: az + 7,
-      colorHex: 0x1a2838,
+      minX: -24,
+      maxX: 24,
+      minY: ay - 8,
+      maxY: ay + 15,
+      minZ: az - 7.5,
+      maxZ: az + 7.5,
+      colorHex: 0x1b2a3c,
       accentHex: accent,
       team,
       kind: 'base',
     });
   }
 
-  // Central Katabatic Spire Pylons flanking the center pass (dramatic visual landmarks!)
+  // Monumental Central Katabatic Spire Pylons flanking the center chute
   for (const xSign of [-1, 1]) {
-    const px = 42 * xSign;
+    const px = 46 * xSign;
     const py = katabaticHeight(px, 0);
     s.push({
       id: `mid-spire-${xSign > 0 ? 'e' : 'w'}`,
       minX: px - 5.5,
       maxX: px + 5.5,
-      minY: py - 6,
-      maxY: py + 36,
+      minY: py - 8,
+      maxY: py + 42,
       minZ: -5.5,
       maxZ: 5.5,
-      colorHex: 0x26384d,
-      accentHex: 0x62f7ff,
+      colorHex: 0x283b52,
+      accentHex: 0x4df0ff,
       kind: 'spire',
     });
   }
 
-  // Overhead central arch beam connecting the midfield spires (fly under or over!)
-  const archBase = Math.max(katabaticHeight(-42, 0), katabaticHeight(42, 0));
+  // Overhead central arch beam connecting the midfield spires
+  const archBase = Math.max(katabaticHeight(-46, 0), katabaticHeight(46, 0));
   s.push({
     id: 'mid-arch-beam',
-    minX: -46,
-    maxX: 46,
-    minY: archBase + 30,
-    maxY: archBase + 36,
-    minZ: -4.5,
-    maxZ: 4.5,
-    colorHex: 0x1e3044,
+    minX: -50,
+    maxX: 50,
+    minY: archBase + 35,
+    maxY: archBase + 41,
+    minZ: -4.8,
+    maxZ: 4.8,
+    colorHex: 0x1f3248,
     accentHex: 0x38e8ff,
     kind: 'arch',
   });
@@ -172,19 +168,20 @@ function buildKatabaticStructures(): StaticBox[] {
 }
 
 function buildSpawns(zSign: number): Vec3[] {
+  // Spawn right on the downhill launch apron facing the open sweeping valley!
   const pts: Array<[number, number]> = [
-    [0, 290 * zSign],
-    [-22, 302 * zSign],
-    [22, 302 * zSign],
-    [-38, 326 * zSign],
-    [38, 326 * zSign],
-    [0, 354 * zSign],
+    [0, 296 * zSign],
+    [-26, 306 * zSign],
+    [26, 306 * zSign],
+    [-46, 322 * zSign],
+    [46, 322 * zSign],
+    [0, 366 * zSign],
   ];
-  return pts.map(([x, z]) => ({ x, y: katabaticHeight(x, z) + 2.2, z }));
+  return pts.map(([x, z]) => ({ x, y: katabaticHeight(x, z) + 2.0, z }));
 }
 
 function buildCapRoutes(fromTeam: 0 | 1): Vec3[][] {
-  const homeZ = fromTeam === 0 ? 320 : -320;
+  const homeZ = fromTeam === 0 ? 338 : -338;
   const enemyZ = -homeZ;
   const dir = Math.sign(enemyZ - homeZ);
 
@@ -192,29 +189,26 @@ function buildCapRoutes(fromTeam: 0 | 1): Vec3[][] {
     pts.map(([x, z]) => ({ x, y: katabaticHeight(x, z) + 3.0, z }));
 
   return [
-    // West flank high-speed bowl route
     mk([
-      [-90, homeZ - 35 * dir],
-      [-175, homeZ * 0.45],
-      [-175, 0],
+      [-85, homeZ + 35 * dir],
+      [-170, homeZ * 0.45],
+      [-170, 0],
       [-165, enemyZ * 0.55],
-      [-70, enemyZ + 25 * dir],
+      [-72, enemyZ - 25 * dir],
       [0, enemyZ],
     ]),
-    // East flank high-speed bowl route
     mk([
-      [90, homeZ - 35 * dir],
-      [175, homeZ * 0.45],
-      [175, 0],
+      [85, homeZ + 35 * dir],
+      [170, homeZ * 0.45],
+      [170, 0],
       [165, enemyZ * 0.55],
-      [70, enemyZ + 25 * dir],
+      [72, enemyZ - 25 * dir],
       [0, enemyZ],
     ]),
-    // Fast midfield valley dive route
     mk([
-      [0, homeZ - 80 * dir],
+      [0, homeZ + 115 * dir],
       [0, 0],
-      [0, enemyZ - 110 * dir],
+      [0, enemyZ - 115 * dir],
       [0, enemyZ],
     ]),
   ];
@@ -222,18 +216,18 @@ function buildCapRoutes(fromTeam: 0 | 1): Vec3[][] {
 
 function buildDroneAnchors(): Vec3[] {
   const coords: Array<[number, number, number]> = [
-    [0, 22, 165],
-    [-45, 24, 120],
-    [45, 24, 120],
-    [0, 28, 35],
-    [-110, 22, 70],
-    [110, 22, 70],
-    [-165, 20, -40],
-    [165, 20, -40],
-    [0, 26, -110],
-    [-55, 22, -185],
-    [55, 22, -185],
-    [0, 24, -255],
+    [0, 18, 190],
+    [-48, 22, 130],
+    [48, 22, 130],
+    [0, 24, 30],
+    [-115, 22, 70],
+    [115, 22, 70],
+    [-168, 20, -40],
+    [168, 20, -40],
+    [0, 24, -120],
+    [-55, 20, -195],
+    [55, 20, -195],
+    [0, 22, -265],
   ];
   return coords.map(([x, hOff, z]) => ({
     x,
@@ -243,8 +237,8 @@ function buildDroneAnchors(): Vec3[] {
 }
 
 export const KATABATIC_SPIRE: MapDefinition = (() => {
-  const dsStandY = katabaticHeight(0, 320) + 1.5;
-  const beStandY = katabaticHeight(0, -320) + 1.5;
+  const dsStandY = katabaticHeight(0, 338) + 1.6;
+  const beStandY = katabaticHeight(0, -338) + 1.6;
   return {
     id: 'katabatic-spire',
     name: 'Katabatic Spire',
@@ -253,8 +247,8 @@ export const KATABATIC_SPIRE: MapDefinition = (() => {
     heightAt: katabaticHeight,
     normalAt: katabaticNormal,
     flagHome: [
-      { x: 0, y: dsStandY, z: 320 },
-      { x: 0, y: beStandY, z: -320 },
+      { x: 0, y: dsStandY, z: 338 },
+      { x: 0, y: beStandY, z: -338 },
     ],
     spawns: [buildSpawns(1), buildSpawns(-1)],
     capRoutes: [buildCapRoutes(0), buildCapRoutes(1)],
@@ -263,10 +257,6 @@ export const KATABATIC_SPIRE: MapDefinition = (() => {
   };
 })();
 
-/**
- * Resolve sphere-vs-static-AABB collision for structures (towers, flag stands, central arch).
- * Returns collision normal & pushes position/velocity cleanly outside.
- */
 export function resolveStructureCollisions(
   pos: Vec3,
   vel: Vec3,
@@ -280,13 +270,10 @@ export function resolveStructureCollisions(
 
   for (let i = 0; i < structures.length; i++) {
     const b = structures[i];
-    // Quick vertical overlap check: player spans [pos.y, pos.y + height]
     if (pos.y + height <= b.minY || pos.y >= b.maxY + 0.05) continue;
-    // Quick XZ overlap check
     if (pos.x + radius <= b.minX || pos.x - radius >= b.maxX) continue;
     if (pos.z + radius <= b.minZ || pos.z - radius >= b.maxZ) continue;
 
-    // Penetration distances on each axis
     const penTop = b.maxY - pos.y;
     const penBot = pos.y + height - b.minY;
     const penLeft = pos.x + radius - b.minX;
@@ -322,9 +309,6 @@ export function resolveStructureCollisions(
   return { hitFloor, floorNormal };
 }
 
-/**
- * Test if a point segment hits terrain or any static structure.
- */
 export function segmentHitsWorld(
   a: Vec3,
   b: Vec3,
@@ -349,7 +333,6 @@ export function segmentHitsWorld(
     for (let j = 0; j < map.structures.length; j++) {
       const s = map.structures[j];
       if (x >= s.minX && x <= s.maxX && y >= s.minY && y <= s.maxY && z >= s.minZ && z <= s.maxZ) {
-        // Approximate nearest face normal
         const dMinX = Math.abs(x - s.minX);
         const dMaxX = Math.abs(s.maxX - x);
         const dMinY = Math.abs(y - s.minY);

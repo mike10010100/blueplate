@@ -4,7 +4,7 @@ import { GamepadUiNavigator } from './input/gamepadNav';
 import { HapticsEngine } from './input/haptics';
 import { InputManager } from './input/inputManager';
 import { BlueplateRenderer } from './render/renderer';
-import { dist3, len3, MS_TO_KMH, SIM_DT } from './sim/detMath';
+import { clamp, dist3, forwardFromYawPitch, len3, MS_TO_KMH, SIM_DT } from './sim/detMath';
 import { KATABATIC_SPIRE } from './sim/terrain';
 import type { GameModeId } from './sim/types';
 import { GameWorld } from './sim/world';
@@ -81,6 +81,51 @@ function toggleMenu(): void {
   }
 }
 
+/**
+ * Compute gentle controller aim-slowdown factor (0.64..1.0) when the player's crosshair
+ * passes within 6.5° of an enemy player or practice drone within 140m.
+ * Never snaps or hijacks the camera — just makes tracking midair targets smooth on sticks!
+ */
+function computeControllerAimSlowdown(w: GameWorld, yaw: number, pitch: number): number {
+  const h = w.getHuman();
+  if (!h.alive) return 1.0;
+  const fwd = forwardFromYawPitch(yaw, pitch);
+  const eyeX = h.pos.x;
+  const eyeY = h.pos.y + 1.65;
+  const eyeZ = h.pos.z;
+
+  const minCos = Math.cos((6.5 * Math.PI) / 180);
+  let bestDot = minCos;
+
+  for (let i = 0; i < w.players.length; i++) {
+    const t = w.players[i];
+    if (!t.alive || t.team === h.team) continue;
+    const dx = t.pos.x - eyeX;
+    const dy = t.pos.y + 1.1 - eyeY;
+    const dz = t.pos.z - eyeZ;
+    const d = len3(dx, dy, dz);
+    if (d < 3 || d > 140) continue;
+    const dot = (dx * fwd.x + dy * fwd.y + dz * fwd.z) / d;
+    if (dot > bestDot) bestDot = dot;
+  }
+
+  for (let i = 0; i < w.drones.length; i++) {
+    const dr = w.drones[i];
+    if (dr.hp <= 0) continue;
+    const dx = dr.pos.x - eyeX;
+    const dy = dr.pos.y - eyeY;
+    const dz = dr.pos.z - eyeZ;
+    const d = len3(dx, dy, dz);
+    if (d < 3 || d > 140) continue;
+    const dot = (dx * fwd.x + dy * fwd.y + dz * fwd.z) / d;
+    if (dot > bestDot) bestDot = dot;
+  }
+
+  if (bestDot <= minCos) return 1.0;
+  const t = clamp((bestDot - minCos) / (1 - minCos), 0, 1);
+  return 1.0 - t * 0.36;
+}
+
 const input = new InputManager(canvas, {
   onVgsKey: (key) => {
     const wasOpen = vgs.isOpen();
@@ -130,6 +175,7 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
       const handle = atproto.getIdentity()?.handle ?? 'YOU';
       world = createWorldFromSelection(currentSelection, handle);
       const h = world.getHuman();
+      input.resetAutoSki();
       input.setLookAngles(h.yaw, h.pitch);
     } else {
       world.setHumanLoadout(sel.armorClass, sel.pack, sel.weapons);
@@ -216,12 +262,16 @@ declare global {
         hp: number;
         energy: number;
         playerCount: number;
+        projectileCount: number;
         bluePlates: number;
         teamScores: [number, number];
         menuOpen: boolean;
         yaw: number;
         pitch: number;
         usingGamepad: boolean;
+        skiing: boolean;
+        autoSki: boolean;
+        thirdPerson: boolean;
       };
       startMode: (mode: GameModeId) => void;
       triggerVgsShazbot: () => void;
@@ -240,17 +290,22 @@ window.__BLUEPLATE__ = {
       hp: Math.round(h.hp),
       energy: Math.round(h.energy),
       playerCount: world.players.length,
+      projectileCount: world.projectiles.length,
       bluePlates: h.bluePlates,
       teamScores: [...world.teamScores] as [number, number],
       menuOpen: hud.isMenuOpen(),
       yaw: h.yaw,
       pitch: h.pitch,
       usingGamepad: input.isUsingGamepad(),
+      skiing: h.skiing,
+      autoSki: input.isAutoSkiActive(),
+      thirdPerson: renderer.thirdPerson,
     };
   },
   startMode: (mode: GameModeId) => {
     currentSelection.mode = mode;
     world = createWorldFromSelection(currentSelection, atproto.getIdentity()?.handle ?? 'YOU');
+    input.resetAutoSki();
     hud.closeMenu();
     input.setMenuOpen(false);
   },
@@ -269,7 +324,12 @@ function frame(nowMs: number): void {
 
   // Poll controller UI navigator (when menu open) AND independent twin-stick camera (when playing)
   gamepadNav.poll(nowMs);
-  input.pollGamepadCameraAndActions(frameDt, nowMs);
+  const b = input.getBindings();
+  const aimSlowdown =
+    !hud.isMenuOpen() && input.isUsingGamepad() && b.controllerAimAssist
+      ? computeControllerAimSlowdown(world, input.yaw, input.pitch)
+      : 1.0;
+  input.pollGamepadCameraAndActions(frameDt, nowMs, aimSlowdown);
 
   const humanInput = input.sampleInput();
   accumulator += frameDt;
@@ -312,7 +372,6 @@ function frame(nowMs: number): void {
   }
 
   const h = world.getHuman();
-  const b = input.getBindings();
   sound.updateContinuous({
     speedKmh: len3(h.vel.x, h.vel.y, h.vel.z) * MS_TO_KMH,
     grounded: h.grounded,
@@ -333,7 +392,14 @@ function frame(nowMs: number): void {
   });
 
   renderer.render(world, frameDt);
-  hud.update(world, vgs, input.isPointerLocked(), input.isUsingGamepad(), input.getPromptFamily());
+  hud.update(
+    world,
+    vgs,
+    input.isPointerLocked(),
+    input.isUsingGamepad(),
+    input.getPromptFamily(),
+    input.isAutoSkiActive(),
+  );
 
   requestAnimationFrame(frame);
 }
