@@ -184,4 +184,35 @@ describe('blueplate 120 Hz skiing, downjet, and impulse physics', () => {
     expect(taunt?.code).toBe('VGTG');
     expect(taunt?.text).toBe('I am the greatest!');
   });
+
+  it('vectors jetpack and downjet thrust in desired air-steering direction at high speed', () => {
+    const worldJet = new GameWorld({ mode: 'sandbox', humanClass: 'light', humanPack: 'downjet' });
+    const pJet = worldJet.getHuman();
+    // Airborne at 220 km/h heading straight -Z (yaw = 0)
+    pJet.pos = { x: 0, y: worldJet.map.heightAt(0, 0) + 45, z: 0 };
+    pJet.vel = { x: 0, y: 2, z: -61 };
+    pJet.grounded = false;
+
+    for (let i = 0; i < 96; i++) {
+      worldJet.step({ ...neutralInput(0, 0), jet: true, moveRight: 1 }, SIM_DT);
+    }
+    const turnDegJet = (Math.atan2(pJet.vel.x, -pJet.vel.z) * 180) / Math.PI;
+    expect(pJet.vel.y).toBeGreaterThan(8); // Still climbs strongly upward!
+    expect(turnDegJet).toBeGreaterThan(28); // Crisp vectored aerial carving!
+    expect(Math.hypot(pJet.vel.x, pJet.vel.z) * MS_TO_KMH).toBeGreaterThan(190);
+
+    // Same test for Downjet + Left air-steering dive
+    const worldDive = new GameWorld({ mode: 'sandbox', humanClass: 'light', humanPack: 'downjet' });
+    const pDive = worldDive.getHuman();
+    pDive.pos = { x: 0, y: worldDive.map.heightAt(0, 0) + 75, z: 0 };
+    pDive.vel = { x: 0, y: 0, z: -61 };
+    pDive.grounded = false;
+
+    for (let i = 0; i < 84; i++) {
+      worldDive.step({ ...neutralInput(0, 0), downjet: true, moveRight: -1 }, SIM_DT);
+    }
+    const turnDegDive = (Math.atan2(-pDive.vel.x, -pDive.vel.z) * 180) / Math.PI;
+    expect(pDive.vel.y).toBeLessThan(-25); // Dives sharply downward!
+    expect(turnDegDive).toBeGreaterThan(20); // Actively steers dive trajectory left!
+  });
 });

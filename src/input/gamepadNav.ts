@@ -231,6 +231,7 @@ export class GamepadUiNavigator {
   private editingFocusId: string | null = null;
   private editingEl: HTMLSelectElement | HTMLInputElement | null = null;
   private editingOriginalValue = '';
+  private selectPopupEl: HTMLElement | null = null;
 
   // Pointer jitter guard (only hide controller ring on real intentional mouse movement > 28px)
   private lastPointerX: number | null = null;
@@ -267,7 +268,14 @@ export class GamepadUiNavigator {
     );
     window.addEventListener(
       'pointerdown',
-      () => {
+      (e) => {
+        if (
+          this.selectPopupEl &&
+          e.target instanceof Node &&
+          this.selectPopupEl.contains(e.target)
+        ) {
+          return;
+        }
         if (this.active) {
           this.exitEditMode(false);
           this.setActive(false);
@@ -276,6 +284,129 @@ export class GamepadUiNavigator {
       { passive: true },
     );
     this.ensureHintBar();
+    this.ensureSelectPopup();
+  }
+
+  private ensureSelectPopup(): void {
+    if (typeof document === 'undefined') return;
+    let pop = document.getElementById('gamepad-select-popup');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'gamepad-select-popup';
+      pop.className = 'gamepad-select-popup hidden';
+      pop.setAttribute('role', 'listbox');
+      if ('popover' in HTMLElement.prototype) {
+        pop.setAttribute('popover', 'manual');
+      }
+      document.body.appendChild(pop);
+    }
+    this.selectPopupEl = pop;
+  }
+
+  private openSelectPopup(sel: HTMLSelectElement): void {
+    const pop = this.selectPopupEl;
+    if (!pop) return;
+
+    const opts = Array.from(sel.options);
+    const activeIdx = Math.max(0, sel.selectedIndex);
+    pop.innerHTML = '';
+
+    for (let i = 0; i < opts.length; i++) {
+      const opt = opts[i];
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = `gsp-option${i === activeIdx ? ' active' : ''}`;
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', i === activeIdx ? 'true' : 'false');
+      row.dataset.optIdx = String(i);
+
+      const left = document.createElement('span');
+      left.className = 'gsp-opt-label';
+      left.textContent = `${i === activeIdx ? '▸ ' : ''}${opt.textContent?.trim() ?? opt.value}`;
+      row.appendChild(left);
+
+      if (opt.value === this.editingOriginalValue) {
+        const badge = document.createElement('span');
+        badge.className = 'gsp-opt-badge';
+        badge.textContent = '✓';
+        row.appendChild(badge);
+      }
+
+      row.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        sel.selectedIndex = i;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        this.exitEditMode(false);
+        sel.focus({ preventScroll: true });
+        this.callbacks.onFeedback?.('confirm');
+      });
+
+      pop.appendChild(row);
+    }
+
+    // Anchor cleanly right below (or above if near bottom edge) the <select> in the top layer!
+    const rect = sel.getBoundingClientRect();
+    const width = Math.max(rect.width, 210);
+    const leftPx = Math.max(12, Math.min(window.innerWidth - width - 12, rect.left));
+    const spaceBelow = window.innerHeight - rect.bottom - 68;
+    const spaceAbove = rect.top - 16;
+    const placeAbove = spaceBelow < 160 && spaceAbove > spaceBelow;
+    const maxH = Math.max(110, Math.min(260, placeAbove ? spaceAbove - 8 : spaceBelow - 8));
+
+    pop.style.width = `${Math.round(width)}px`;
+    pop.style.left = `${Math.round(leftPx)}px`;
+    pop.style.maxHeight = `${Math.round(maxH)}px`;
+    if (placeAbove) {
+      pop.style.top = 'auto';
+      pop.style.bottom = `${Math.round(window.innerHeight - rect.top + 6)}px`;
+    } else {
+      pop.style.bottom = 'auto';
+      pop.style.top = `${Math.round(rect.bottom + 6)}px`;
+    }
+
+    pop.classList.remove('hidden');
+    const popApi = pop as HTMLElement & { showPopover?: () => void; hidePopover?: () => void };
+    if (typeof popApi.showPopover === 'function') {
+      try {
+        if (pop.matches(':popover-open')) popApi.hidePopover?.();
+        popApi.showPopover();
+      } catch {
+        // ignore
+      }
+    }
+    this.syncSelectPopupSelection(sel);
+  }
+
+  private syncSelectPopupSelection(sel: HTMLSelectElement): void {
+    const pop = this.selectPopupEl;
+    if (!pop || pop.classList.contains('hidden')) return;
+    const activeIdx = Math.max(0, sel.selectedIndex);
+    const rows = pop.querySelectorAll<HTMLButtonElement>('.gsp-option');
+    rows.forEach((row, i) => {
+      const isAct = i === activeIdx;
+      row.classList.toggle('active', isAct);
+      row.setAttribute('aria-selected', isAct ? 'true' : 'false');
+      const lbl = row.querySelector<HTMLElement>('.gsp-opt-label');
+      const rawText = sel.options[i]?.textContent?.trim() ?? sel.options[i]?.value ?? '';
+      if (lbl) lbl.textContent = `${isAct ? '▸ ' : ''}${rawText}`;
+      if (isAct) {
+        row.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    });
+  }
+
+  private closeSelectPopup(): void {
+    const pop = this.selectPopupEl;
+    if (!pop) return;
+    pop.classList.add('hidden');
+    const popApi = pop as HTMLElement & { hidePopover?: () => void };
+    if (typeof popApi.hidePopover === 'function') {
+      try {
+        if (pop.matches(':popover-open')) popApi.hidePopover();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private ensureHintBar(): void {
@@ -470,6 +601,9 @@ export class GamepadUiNavigator {
       if (isEditableControl(found)) {
         this.editingEl = found;
         found.classList.add('gp-editing');
+        if (found instanceof HTMLSelectElement) {
+          this.openSelectPopup(found);
+        }
         return found;
       }
     }
@@ -486,11 +620,15 @@ export class GamepadUiNavigator {
     this.editingOriginalValue = el.value;
     el.classList.add('gp-editing');
     document.body.classList.add('gamepad-editing-control');
+    if (el instanceof HTMLSelectElement) {
+      this.openSelectPopup(el);
+    }
     this.callbacks.onFeedback?.('confirm');
   }
 
   private exitEditMode(revert: boolean): void {
     const el = this.editingEl;
+    this.closeSelectPopup();
     if (el) {
       if (revert && el.isConnected && el.value !== this.editingOriginalValue) {
         el.value = this.editingOriginalValue;
@@ -563,6 +701,7 @@ export class GamepadUiNavigator {
       if (opts.length <= 1) return true;
       el.selectedIndex = (el.selectedIndex + delta + opts.length) % opts.length;
       el.dispatchEvent(new Event('change', { bubbles: true }));
+      this.syncSelectPopupSelection(el);
       this.callbacks.onFeedback?.('move');
       return true;
     }
@@ -639,14 +778,25 @@ export class GamepadUiNavigator {
     const focused = document.activeElement as HTMLElement | null;
 
     let html: string;
-    if (editing) {
+    if (editing instanceof HTMLSelectElement) {
+      html = [
+        '<kbd>▲ ▼</kbd> PICK OPTION',
+        `<kbd>${ok}</kbd> SELECT`,
+        `<kbd>${back}</kbd> CANCEL`,
+      ].join('<span class="ghb-sep">·</span>');
+    } else if (editing) {
       html = [
         '<kbd>◀ ▶</kbd> ADJUST VALUE',
         `<kbd>${ok}</kbd> DONE`,
         `<kbd>${back}</kbd> CANCEL`,
       ].join('<span class="ghb-sep">·</span>');
     } else {
-      const actionLbl = isEditableControl(focused) ? 'EDIT VALUE' : 'SELECT';
+      const actionLbl =
+        focused instanceof HTMLSelectElement
+          ? 'OPEN LIST'
+          : isEditableControl(focused)
+            ? 'EDIT VALUE'
+            : 'SELECT';
       html = [
         '<kbd>D-PAD / STICK</kbd> MOVE',
         `<kbd>${ok}</kbd> ${actionLbl}`,

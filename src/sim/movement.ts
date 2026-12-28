@@ -200,30 +200,90 @@ export function stepPlayerMovement(
       p.vel.y -= GRAVITY * dt;
     }
   } else {
-    // === AIRBORNE / JETPACKING / DOWNJETTING ===
+    // === AIRBORNE / VECTORED JETPACKING / DOWNJETTING ===
     p.vel.y -= GRAVITY * dt;
+    const hSpd = len2(p.vel.x, p.vel.z);
 
     if (wantsJet) {
-      // Balanced Tribes jetpack lift + strong forward/lateral steering
+      // Vectored Tribes Jetpack: crisp upward lift + strong directional thruster steering!
+      // Tilting your movement stick/WASD vectors part of jet thrust in your desired direction
+      // and carves your aerial trajectory smoothly even at 200+ km/h!
       p.vel.y += armor.jetAccelUp * 0.92 * dt;
       if (wishLen > 0.01) {
-        p.vel.x += wishX * armor.jetAccelHoriz * 1.28 * dt;
-        p.vel.z += wishZ * armor.jetAccelHoriz * 1.28 * dt;
+        if (hSpd > 8) {
+          const vxHat = p.vel.x / hSpd;
+          const vzHat = p.vel.z / hSpd;
+          const fwdDot = wishX * vxHat + wishZ * vzHat;
+          const latX = wishX - vxHat * fwdDot;
+          const latZ = wishZ - vzHat * fwdDot;
+
+          // 1. Speed-scaled lateral vectored banking so high-speed aerial turns feel effortless!
+          const latThrust = armor.jetAccelHoriz * 1.7 + Math.min(hSpd, 85) * 0.52;
+          p.vel.x += latX * latThrust * dt;
+          p.vel.z += latZ * latThrust * dt;
+
+          // 2. Along-velocity vectored thrust: strong takeoff & crisp air-braking without runaway overshoot
+          const alongAccel =
+            fwdDot >= 0
+              ? armor.jetAccelHoriz * (hSpd < 36 ? 1.55 : 0.9)
+              : armor.jetAccelHoriz * 1.85;
+          p.vel.x += vxHat * fwdDot * alongAccel * dt;
+          p.vel.z += vzHat * fwdDot * alongAccel * dt;
+        } else {
+          // Low-speed takeoff / hover: full directional jetpack thrust!
+          const directThrust = armor.jetAccelHoriz * 1.75;
+          p.vel.x += wishX * directThrust * dt;
+          p.vel.z += wishZ * directThrust * dt;
+        }
       } else {
-        p.vel.x += basis.fwdX * armor.jetAccelHoriz * 0.4 * dt;
-        p.vel.z += basis.fwdZ * armor.jetAccelHoriz * 0.4 * dt;
+        p.vel.x += basis.fwdX * armor.jetAccelHoriz * 0.42 * dt;
+        p.vel.z += basis.fwdZ * armor.jetAccelHoriz * 0.42 * dt;
       }
     } else if (wantsDownjet) {
-      // Legions-style active downward dive thruster into the next bowl!
+      // Legions-style vectored downward dive thruster: slams down AND actively steers toward
+      // your desired downslope / bowl entry!
       p.vel.y -= armor.downjetAccelDown * 1.18 * dt;
       if (wishLen > 0.01) {
+        if (hSpd > 8) {
+          const vxHat = p.vel.x / hSpd;
+          const vzHat = p.vel.z / hSpd;
+          const fwdDot = wishX * vxHat + wishZ * vzHat;
+          const latX = wishX - vxHat * fwdDot;
+          const latZ = wishZ - vzHat * fwdDot;
+
+          const latDive = armor.jetAccelHoriz * 1.45 + Math.min(hSpd, 85) * 0.44;
+          p.vel.x += latX * latDive * dt;
+          p.vel.z += latZ * latDive * dt;
+
+          const alongDive =
+            fwdDot >= 0
+              ? armor.jetAccelHoriz * (hSpd < 50 ? 1.35 : 0.88)
+              : armor.jetAccelHoriz * 1.45;
+          p.vel.x += vxHat * fwdDot * alongDive * dt;
+          p.vel.z += vzHat * fwdDot * alongDive * dt;
+        } else {
+          const directDive = armor.jetAccelHoriz * 1.45;
+          p.vel.x += wishX * directDive * dt;
+          p.vel.z += wishZ * directDive * dt;
+        }
+      }
+    } else if (wishLen > 0.01) {
+      // Responsive passive air-strafe control so landing on downslopes feels pinpoint accurate
+      if (hSpd > 10) {
+        const vxHat = p.vel.x / hSpd;
+        const vzHat = p.vel.z / hSpd;
+        const fwdDot = wishX * vxHat + wishZ * vzHat;
+        const latX = wishX - vxHat * fwdDot;
+        const latZ = wishZ - vzHat * fwdDot;
+        const latGlide = armor.airControlAccel * 1.65 + Math.min(hSpd, 75) * 0.22;
+        p.vel.x += latX * latGlide * dt;
+        p.vel.z += latZ * latGlide * dt;
+        p.vel.x += vxHat * fwdDot * armor.airControlAccel * 1.45 * dt;
+        p.vel.z += vzHat * fwdDot * armor.airControlAccel * 1.45 * dt;
+      } else {
         p.vel.x += wishX * armor.airControlAccel * 1.65 * dt;
         p.vel.z += wishZ * armor.airControlAccel * 1.65 * dt;
       }
-    } else if (wishLen > 0.01) {
-      // Responsive Tribes air-strafe control so landing on downslopes feels pinpoint accurate
-      p.vel.x += wishX * armor.airControlAccel * 1.55 * dt;
-      p.vel.z += wishZ * armor.airControlAccel * 1.55 * dt;
     }
   }
 

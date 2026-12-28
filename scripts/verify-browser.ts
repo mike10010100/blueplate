@@ -188,26 +188,40 @@ async function main(): Promise<void> {
           `D-Pad Right on <select> should move to select-wep-1 without mutating value! focus=${String(await activeFid())}, before=${wep0Before}, after=${wep0After}`,
         );
       }
-      // Enter Edit Mode with ✕, step option with RIGHT, cancel with ○ -> reverts value AND keeps menu open!
+      // Enter Edit Mode with ✕ -> EXPANDS top-layer #gamepad-select-popup showing all weapon options!
       const wep1Orig = await page.locator('[data-focus-id="select-wep-1"]').inputValue();
-      await tapVirtualButton(page, 0); // ✕ enters cyan Edit Mode
+      await tapVirtualButton(page, 0); // ✕ opens expanded cyan dropdown popup
       const editingClassCount = await page
         .locator('.gp-editing[data-focus-id="select-wep-1"]')
         .count();
-      if (editingClassCount !== 1) {
-        throw new Error('Expected ✕ on <select> to enter Edit Mode (.gp-editing)');
+      const popupOptCount = await page
+        .locator('#gamepad-select-popup:not(.hidden) .gsp-option')
+        .count();
+      if (editingClassCount !== 1 || popupOptCount < 3) {
+        throw new Error(
+          `Expected ✕ on <select> to expand #gamepad-select-popup! editing=${editingClassCount}, opts=${popupOptCount}`,
+        );
       }
-      await tapVirtualButton(page, 15); // RIGHT steps option inside Edit Mode
+      await tapVirtualButton(page, 13); // DOWN moves highlight inside expanded dropdown list!
       const wep1Stepped = await page.locator('[data-focus-id="select-wep-1"]').inputValue();
       if (wep1Stepped === wep1Orig) {
-        throw new Error('Expected RIGHT inside Edit Mode to change <select> value');
+        throw new Error('Expected DOWN inside expanded dropdown popup to change <select> value');
       }
-      await tapVirtualButton(page, 1); // ○ cancels Edit Mode & reverts without closing dialog!
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-dropdown-expanded.png') });
+      }
+      await tapVirtualButton(page, 1); // ○ cancels Edit Mode, collapses popup & reverts without closing dialog!
       const wep1Reverted = await page.locator('[data-focus-id="select-wep-1"]').inputValue();
+      const popupStillVisible = await page.locator('#gamepad-select-popup:not(.hidden)').count();
       const stillOpen = await page.locator('dialog#blueplate-menu[open]').count();
-      if (wep1Reverted !== wep1Orig || stillOpen !== 1 || (await activeFid()) !== 'select-wep-1') {
+      if (
+        wep1Reverted !== wep1Orig ||
+        popupStillVisible !== 0 ||
+        stillOpen !== 1 ||
+        (await activeFid()) !== 'select-wep-1'
+      ) {
         throw new Error(
-          `Cancel Edit Mode failed: val=${wep1Reverted} (orig ${wep1Orig}), open=${stillOpen}, focus=${String(await activeFid())}`,
+          `Cancel Edit Mode failed: val=${wep1Reverted} (orig ${wep1Orig}), popupVisible=${popupStillVisible}, open=${stillOpen}, focus=${String(await activeFid())}`,
         );
       }
 

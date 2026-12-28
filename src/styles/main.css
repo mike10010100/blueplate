@@ -1419,6 +1419,59 @@ body.gamepad-editing-control .gamepad-hint-bar {
   box-shadow: 0 0 20px rgba(56, 232, 255, 0.35);
 }
 
+.gamepad-select-popup {
+  position: fixed;
+  margin: 0;
+  padding: 6px;
+  border-radius: 10px;
+  background: rgba(5, 14, 28, 0.97);
+  border: 2px solid var(--cyan);
+  box-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.72),
+    0 0 22px rgba(56, 232, 255, 0.38);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  z-index: 10000;
+}
+
+.gamepad-select-popup.hidden {
+  display: none;
+}
+
+.gsp-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-main);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gsp-option.active {
+  background: rgba(56, 232, 255, 0.24);
+  border-color: var(--cyan);
+  color: #ffffff;
+  font-weight: 800;
+  box-shadow: 0 0 12px rgba(56, 232, 255, 0.35);
+}
+
+.gsp-opt-badge {
+  color: var(--emerald);
+  font-size: 11px;
+  font-weight: 900;
+}
+
 .gamepad-hint-bar kbd {
   background: rgba(56, 232, 255, 0.2);
   border: 1px solid rgba(56, 232, 255, 0.55);
