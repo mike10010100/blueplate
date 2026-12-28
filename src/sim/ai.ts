@@ -91,7 +91,24 @@ export function computeBotInput(
   let navGoal: Vec3 = { x: 0, y: map.heightAt(0, 0), z: 0 };
   let wantsFastSki = true;
 
-  if (mode === 'ctf') {
+  if (mode === 'rabbit') {
+    const rabbitFlag = flags[1];
+    if (bot.carryingFlagTeam !== null) {
+      // I am the Rabbit -> carve high-speed evasion loops around the outer bowls!
+      const orbitAng = bot.id * 1.1 + bot.botStrafeDir * 1.4;
+      const rx = Math.cos(orbitAng) * map.halfExtent * 0.45;
+      const rz = Math.sin(orbitAng) * map.halfExtent * 0.45;
+      navGoal = { x: rx, y: map.heightAt(rx, rz), z: rz };
+    } else {
+      // Hunt the Rabbit or race for the loose golden Rabbit flag!
+      navGoal = rabbitFlag.pos;
+    }
+  } else if (mode === 'arena') {
+    // Honor-Fusor Arena: intense midfield bowl aerial dueling!
+    const roamX = Math.sin(bot.id * 1.9 + bot.botStrafeDir) * (map.halfExtent * 0.25);
+    const roamZ = Math.cos(bot.id * 1.3) * (map.halfExtent * 0.22);
+    navGoal = { x: roamX, y: map.heightAt(roamX, roamZ), z: roamZ };
+  } else if (mode === 'ctf') {
     if (bot.carryingFlagTeam !== null) {
       // Carrying enemy flag -> ski straight home along high-speed flank!
       navGoal = ownFlag.homePos;
@@ -132,15 +149,21 @@ export function computeBotInput(
     navGoal = { x: roamX, y: map.heightAt(roamX, roamZ), z: roamZ };
   }
 
-  // 2. Find best visible combat target
+  // 2. Find best visible combat target (Free-for-all hunting in Rabbit, team-vs-team otherwise)
   let bestTarget: PlayerState | null = null;
   let bestDist = tune.fireRange;
   for (let i = 0; i < players.length; i++) {
     const other = players[i];
-    if (!other.alive || other.team === bot.team) continue;
+    if (!other.alive || other.id === bot.id) continue;
+    if (mode !== 'rabbit' && other.team === bot.team) continue;
     const d = dist3(bot.pos, other.pos);
-    // Prioritize enemy flag carrier!
-    const effectiveDist = other.carryingFlagTeam !== null ? d * 0.62 : d;
+    // Prioritize Rabbit / enemy flag carrier!
+    const effectiveDist =
+      mode === 'rabbit' && other.carryingFlagTeam !== null
+        ? d * 0.35
+        : other.carryingFlagTeam !== null
+          ? d * 0.62
+          : d;
     if (effectiveDist < bestDist) {
       bestDist = effectiveDist;
       bestTarget = other;

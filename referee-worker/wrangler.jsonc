@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "blueplate-referee",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "ALLOWED_ORIGIN": "https://blueplate.mike10010100.com",
+    "MAX_CLOCK_DRIFT_MS": "1500"
+  },
+  // Set secret in production via: wrangler secret put REFEREE_SIGNING_SEED (64-char hex = 32 bytes)
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  }
+}

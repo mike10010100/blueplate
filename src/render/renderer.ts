@@ -1,8 +1,10 @@
 import * as THREE from 'three';
 import { ARMOR_CLASSES, WEAPONS } from '../content/loadouts';
 import { clamp, forwardFromYawPitch, horizontalBasis, len3, MS_TO_KMH } from '../sim/detMath';
+import type { GhostSample } from '../sim/timeTrial';
 import type {
   MapDefinition,
+  MapId,
   ProjectileState,
   SimEvent,
   TargetDrone,
@@ -21,7 +23,7 @@ import {
 export interface TacticalScreenMarker {
   id: string;
   entityId?: number; // Player ID (>0) or negative Drone ID (<0)
-  kind: 'enemy' | 'ally' | 'drone' | 'flag-ds' | 'flag-be' | 'lead';
+  kind: 'enemy' | 'ally' | 'drone' | 'flag-ds' | 'flag-be' | 'flag-rabbit' | 'ghost' | 'lead';
   label: string;
   distM: number;
   hp: number;
@@ -93,10 +95,16 @@ export class BlueplateRenderer {
   readonly fallbackWebglMode: boolean;
 
   private contextLost = false;
+  private currentMapId: MapId;
   private vfx: VfxEngine;
-  private worldProps: AnimatedWorldProps;
+  private worldProps!: AnimatedWorldProps;
   private skyMat!: THREE.ShaderMaterial;
+  private skyMesh!: THREE.Mesh;
   private terrainMat!: THREE.ShaderMaterial;
+  private terrainMesh!: THREE.Mesh;
+  private sunLight!: THREE.DirectionalLight;
+  private hemiLight!: THREE.HemisphereLight;
+  private rimLight!: THREE.DirectionalLight;
 
   // Post-processing targets & passes (WebGL2 MSAA + 3-pass Kawase Bloom + ACES + Speedlines)
   private sceneTarget: THREE.WebGLRenderTarget;
@@ -115,6 +123,12 @@ export class BlueplateRenderer {
   private projMeshes = new Map<number, THREE.Group>();
   private droneMeshes = new Map<number, THREE.Group>();
   private flagMeshes: [THREE.Group, THREE.Group];
+  private rabbitFlagMesh: THREE.Group;
+  private rabbitAuraMesh: THREE.Mesh;
+  private ghostRig: THREE.Group;
+  private ghostHaloRing: THREE.Mesh;
+  private ghostJetFlame: THREE.Mesh;
+  private ghostDownjetFlame: THREE.Mesh;
 
   private viewmodel: ViewmodelRig;
   private vmRecoil = 0;
@@ -194,20 +208,52 @@ export class BlueplateRenderer {
     this.compositeMat.uniforms.uReducedMotion.value = this.reducedMotion ? 1.0 : 0.0;
     this.postScene.add(new THREE.Mesh(quadGeo, this.compositeMat));
 
+    this.currentMapId = map.id;
     this.scene = new THREE.Scene();
-    this.scene.background = ALPINE_FOG_COLOR.clone();
-    this.scene.fog = new THREE.FogExp2(ALPINE_FOG_COLOR.getHex(), ALPINE_FOG_DENSITY);
+    this.scene.background = new THREE.Color(map.theme.fogHex ?? ALPINE_FOG_COLOR.getHex());
+    this.scene.fog = new THREE.FogExp2(
+      map.theme.fogHex ?? ALPINE_FOG_COLOR.getHex(),
+      map.theme.fogDensity ?? ALPINE_FOG_DENSITY,
+    );
 
     this.camera = new THREE.PerspectiveCamera(92, w / h, 0.08, 2200);
     this.scene.add(this.camera);
 
-    this.setupLightingAndSky();
+    this.setupLightingAndSky(map);
     this.buildTerrain(map);
     this.worldProps = buildKatabaticWorldProps(this.scene, map);
     this.vfx = new VfxEngine(this.scene);
 
     this.flagMeshes = [this.buildFlagMesh(0), this.buildFlagMesh(1)];
-    this.scene.add(this.flagMeshes[0], this.flagMeshes[1]);
+    this.rabbitFlagMesh = this.buildRabbitFlagMesh();
+    this.rabbitFlagMesh.visible = false;
+    this.rabbitAuraMesh = new THREE.Mesh(
+      new THREE.TorusGeometry(1.4, 0.14, 8, 24),
+      new THREE.MeshBasicMaterial({
+        color: 0xffd23f,
+        transparent: true,
+        opacity: 0.9,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    this.rabbitAuraMesh.rotation.x = Math.PI / 2;
+    this.rabbitAuraMesh.visible = false;
+
+    const ghostBuilt = this.buildGhostRig();
+    this.ghostRig = ghostBuilt.root;
+    this.ghostHaloRing = ghostBuilt.haloRing;
+    this.ghostJetFlame = ghostBuilt.jetFlame;
+    this.ghostDownjetFlame = ghostBuilt.downjetFlame;
+    this.ghostRig.visible = false;
+
+    this.scene.add(
+      this.flagMeshes[0],
+      this.flagMeshes[1],
+      this.rabbitFlagMesh,
+      this.rabbitAuraMesh,
+      this.ghostRig,
+    );
 
     // First-person sculpted weapon viewmodels attached cleanly clear of bottom-right HUD
     this.viewmodel = buildViewmodelRig();
@@ -243,21 +289,82 @@ export class BlueplateRenderer {
     this.bloomTargetC.setSize(Math.max(1, Math.floor(pxW / 4)), Math.max(1, Math.floor(pxH / 4)));
   }
 
-  private setupLightingAndSky(): void {
-    const hemi = new THREE.HemisphereLight(0xdcf1ff, 0x345276, 1.3);
-    this.scene.add(hemi);
+  private disposeObjectTree(obj: THREE.Object3D): void {
+    obj.traverse((child) => {
+      if ((child as THREE.Mesh).isMesh) {
+        const mesh = child as THREE.Mesh;
+        mesh.geometry?.dispose();
+        if (Array.isArray(mesh.material)) {
+          for (const m of mesh.material) m.dispose();
+        } else {
+          mesh.material?.dispose();
+        }
+      }
+    });
+  }
 
-    const sun = new THREE.DirectionalLight(0xfff7e6, 1.85);
-    sun.position.set(240, 320, 170);
-    this.scene.add(sun);
+  /**
+   * Live biome & geometry swap for the 5-map pack — cleanly disposes previous map assets!
+   */
+  loadMap(map: MapDefinition): void {
+    if (this.currentMapId === map.id) return;
+    this.currentMapId = map.id;
 
-    const rim = new THREE.DirectionalLight(0x4de6ff, 0.7);
-    rim.position.set(-240, 160, -260);
-    this.scene.add(rim);
+    // Dispose old sky, terrain & architectural world props
+    if (this.terrainMesh) {
+      this.scene.remove(this.terrainMesh);
+      this.disposeObjectTree(this.terrainMesh);
+    }
+    if (this.skyMesh) {
+      this.scene.remove(this.skyMesh);
+      this.disposeObjectTree(this.skyMesh);
+    }
+    if (this.worldProps?.root) {
+      this.scene.remove(this.worldProps.root);
+      this.disposeObjectTree(this.worldProps.root);
+    }
+
+    // Update fog, background, sun & sky uniforms to the new biome palette
+    this.scene.background = new THREE.Color(map.theme.fogHex);
+    this.scene.fog = new THREE.FogExp2(map.theme.fogHex, map.theme.fogDensity);
+    this.sunLight.position.set(
+      map.theme.sunDir[0] * 460,
+      map.theme.sunDir[1] * 460,
+      map.theme.sunDir[2] * 460,
+    );
+    this.hemiLight.color.setHex(map.theme.skyHorizonHex);
+    this.hemiLight.groundColor.setHex(map.theme.rockDarkHex);
+    this.rimLight.color.setHex(map.theme.contourHex);
 
     const skyGeo = new THREE.SphereGeometry(1850, 36, 22);
-    this.skyMat = createAlpineSkyMaterial();
-    this.scene.add(new THREE.Mesh(skyGeo, this.skyMat));
+    this.skyMat = createAlpineSkyMaterial(map.theme);
+    this.skyMesh = new THREE.Mesh(skyGeo, this.skyMat);
+    this.scene.add(this.skyMesh);
+
+    this.buildTerrain(map);
+    this.worldProps = buildKatabaticWorldProps(this.scene, map);
+  }
+
+  private setupLightingAndSky(map: MapDefinition): void {
+    this.hemiLight = new THREE.HemisphereLight(map.theme.skyHorizonHex, map.theme.rockDarkHex, 1.3);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xfff7e6, 1.85);
+    this.sunLight.position.set(
+      map.theme.sunDir[0] * 460,
+      map.theme.sunDir[1] * 460,
+      map.theme.sunDir[2] * 460,
+    );
+    this.scene.add(this.sunLight);
+
+    this.rimLight = new THREE.DirectionalLight(map.theme.contourHex, 0.72);
+    this.rimLight.position.set(-240, 160, -260);
+    this.scene.add(this.rimLight);
+
+    const skyGeo = new THREE.SphereGeometry(1850, 36, 22);
+    this.skyMat = createAlpineSkyMaterial(map.theme);
+    this.skyMesh = new THREE.Mesh(skyGeo, this.skyMat);
+    this.scene.add(this.skyMesh);
   }
 
   private buildTerrain(map: MapDefinition): void {
@@ -279,8 +386,145 @@ export class BlueplateRenderer {
     }
     geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
 
-    this.terrainMat = createAlpineTerrainMaterial();
-    this.scene.add(new THREE.Mesh(geo, this.terrainMat));
+    this.terrainMat = createAlpineTerrainMaterial(map.theme);
+    this.terrainMesh = new THREE.Mesh(geo, this.terrainMat);
+    this.scene.add(this.terrainMesh);
+  }
+
+  private buildRabbitFlagMesh(): THREE.Group {
+    const g = new THREE.Group();
+    const gold = 0xffcf33;
+
+    const pole = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.14, 0.19, 7.6, 8),
+      createFacetAlloyMaterial({ color: 0xffe999, metallic: 0.78, specStrength: 0.85 }),
+    );
+    pole.position.y = 3.8;
+    g.add(pole);
+
+    const crown = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.68, 0),
+      new THREE.MeshBasicMaterial({ color: gold }),
+    );
+    crown.position.y = 8.0;
+    g.add(crown);
+
+    const pennant = new THREE.Mesh(
+      new THREE.PlaneGeometry(4.2, 2.2),
+      new THREE.MeshBasicMaterial({ color: gold, side: THREE.DoubleSide }),
+    );
+    pennant.position.set(2.1, 6.1, 0);
+    g.add(pennant);
+
+    const beacon = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.38, 0.72, 110, 10, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: gold,
+        transparent: true,
+        opacity: 0.3,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      }),
+    );
+    beacon.position.y = 55;
+    g.add(beacon);
+
+    return g;
+  }
+
+  private buildGhostRig(): {
+    root: THREE.Group;
+    haloRing: THREE.Mesh;
+    jetFlame: THREE.Mesh;
+    downjetFlame: THREE.Mesh;
+  } {
+    const root = new THREE.Group();
+    const holoMat = new THREE.MeshBasicMaterial({
+      color: 0x4df8ff,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const wireMat = new THREE.MeshBasicMaterial({
+      color: 0xffdf6b,
+      wireframe: true,
+      transparent: true,
+      opacity: 0.65,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+
+    const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.54, 0.4, 1.15, 6), holoMat);
+    torso.position.y = 1.45;
+    const torsoWire = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.44, 1.18, 6), wireMat);
+    torsoWire.position.y = 1.45;
+
+    const helm = new THREE.Mesh(new THREE.OctahedronGeometry(0.42, 1), wireMat);
+    helm.position.y = 2.32;
+
+    const wings = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.24, 0.45), holoMat);
+    wings.position.set(0, 1.72, 0.38);
+
+    const legs = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.22, 1.0, 6), holoMat);
+    legs.position.y = 0.52;
+
+    const haloRing = new THREE.Mesh(
+      new THREE.TorusGeometry(1.1, 0.08, 6, 20),
+      new THREE.MeshBasicMaterial({
+        color: 0x4df8ff,
+        transparent: true,
+        opacity: 0.72,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    haloRing.rotation.x = Math.PI / 2;
+    haloRing.position.y = 0.22;
+
+    const jetFlame = new THREE.Mesh(
+      new THREE.ConeGeometry(0.36, 1.5, 6),
+      new THREE.MeshBasicMaterial({
+        color: 0x52ffa0,
+        transparent: true,
+        opacity: 0.78,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    jetFlame.rotation.x = Math.PI;
+    jetFlame.position.set(0, 0.45, 0.48);
+    jetFlame.visible = false;
+
+    const downjetFlame = new THREE.Mesh(
+      new THREE.ConeGeometry(0.4, 1.6, 6),
+      new THREE.MeshBasicMaterial({
+        color: 0xffb84d,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    downjetFlame.position.set(0, 2.75, 0.38);
+    downjetFlame.visible = false;
+
+    root.add(torso, torsoWire, helm, wings, legs, haloRing, jetFlame, downjetFlame);
+    return { root, haloRing, jetFlame, downjetFlame };
+  }
+
+  syncGhost(sample: GhostSample | null): void {
+    if (!sample) {
+      this.ghostRig.visible = false;
+      return;
+    }
+    this.ghostRig.visible = true;
+    this.ghostRig.position.set(sample.x, sample.y, sample.z);
+    this.ghostRig.rotation.y = sample.yaw;
+    this.ghostHaloRing.rotation.z = this.elapsedSec * 3.2;
+    this.ghostJetFlame.visible = (sample.flags & 2) !== 0;
+    this.ghostDownjetFlame.visible = (sample.flags & 4) !== 0;
   }
 
   private buildFlagMesh(team: TeamId): THREE.Group {
@@ -640,13 +884,36 @@ export class BlueplateRenderer {
       }
     }
 
-    // 6. Sync CTF Flags
+    // 6. Sync CTF / Time Trial Flags + Golden Rabbit Flag & Carrier Halo
+    const showTeamFlags = world.config.mode === 'ctf' || world.config.mode === 'timetrial';
     for (let t = 0; t < 2; t++) {
       const f = world.flags[t as TeamId];
       const fm = this.flagMeshes[t as TeamId];
-      fm.visible = world.config.mode === 'ctf';
+      fm.visible = showTeamFlags;
       fm.position.set(f.pos.x, f.pos.y, f.pos.z);
       fm.rotation.y = world.timeSec * 0.9;
+    }
+
+    if (world.config.mode === 'rabbit') {
+      const rf = world.flags[1];
+      this.rabbitFlagMesh.visible = true;
+      this.rabbitFlagMesh.position.set(rf.pos.x, rf.pos.y, rf.pos.z);
+      this.rabbitFlagMesh.rotation.y = world.timeSec * 1.8;
+
+      const holder =
+        world.rabbitHolderId !== null
+          ? world.players.find((pl) => pl.id === world.rabbitHolderId && pl.alive)
+          : undefined;
+      if (holder && (!holder.isHuman || this.thirdPerson)) {
+        this.rabbitAuraMesh.visible = true;
+        this.rabbitAuraMesh.position.set(holder.pos.x, holder.pos.y + 3.2, holder.pos.z);
+        this.rabbitAuraMesh.rotation.z = world.timeSec * 2.4;
+      } else {
+        this.rabbitAuraMesh.visible = false;
+      }
+    } else {
+      this.rabbitFlagMesh.visible = false;
+      this.rabbitAuraMesh.visible = false;
     }
 
     // 7. Emit & update instanced VFX trails, ski sparks, explosions & alpine wind streaks
@@ -699,7 +966,11 @@ export class BlueplateRenderer {
    * Project all live enemies, teammates, practice drones, CTF flags, and an optional
    * Spinfusor/projectile ballistic lead pip into crisp 2D screen-space HUD coordinates!
    */
-  computeTacticalMarkers(world: GameWorld): TacticalScreenMarker[] {
+  computeTacticalMarkers(
+    world: GameWorld,
+    ghostSample?: GhostSample | null,
+    ghostLabel?: string | null,
+  ): TacticalScreenMarker[] {
     const out: TacticalScreenMarker[] = [];
     const human = world.getHuman();
     this.camera.updateMatrixWorld();
@@ -772,10 +1043,11 @@ export class BlueplateRenderer {
     for (let i = 0; i < world.players.length; i++) {
       const p = world.players[i];
       if (!p.alive || p.isHuman) continue;
-      const isEnemy = p.team !== human.team;
+      const isEnemy = world.config.mode === 'rabbit' ? true : p.team !== human.team;
+      const isRabbit = world.config.mode === 'rabbit' && p.carryingFlagTeam !== null;
       const proj = projectPoint(p.pos.x, p.pos.y + 3.0, p.pos.z);
 
-      // Show offscreen edge pointer for enemies within 220m OR carrying flag; skip offscreen allies
+      // Show offscreen edge pointer for enemies within 220m OR carrying flag/Rabbit; skip offscreen allies
       const showOffscreen = isEnemy && (p.carryingFlagTeam !== null || proj.distM < 220);
       if (proj.offscreen && !showOffscreen) continue;
       if (!isEnemy && proj.distM > 360) continue;
@@ -784,7 +1056,11 @@ export class BlueplateRenderer {
         id: `p-${p.id}`,
         entityId: p.id,
         kind: isEnemy ? 'enemy' : 'ally',
-        label: p.carryingFlagTeam !== null ? `FLAG · ${p.handle}` : p.handle,
+        label: isRabbit
+          ? `★ RABBIT · ${p.handle}`
+          : p.carryingFlagTeam !== null
+            ? `FLAG · ${p.handle}`
+            : p.handle,
         distM: Math.round(proj.distM),
         hp: Math.ceil(p.hp),
         maxHp: p.maxHp,
@@ -851,7 +1127,7 @@ export class BlueplateRenderer {
       }
     }
 
-    // 3. CTF Flag Waypoints (always visible on-screen or clamped to edge!)
+    // 3. CTF / Time Trial / Golden Rabbit Flag Waypoints
     if (world.config.mode === 'ctf') {
       for (let t = 0; t < 2; t++) {
         const f = world.flags[t as TeamId];
@@ -865,6 +1141,63 @@ export class BlueplateRenderer {
           maxHp: 1,
           hpRatio: 1,
           carryingFlag: f.carrierId !== null,
+          sx: proj.sx,
+          sy: proj.sy,
+          offscreen: proj.offscreen,
+          edgeAngleRad: proj.edgeAngleRad,
+        });
+      }
+    } else if (world.config.mode === 'timetrial') {
+      const targetIdx: TeamId = human.carryingFlagTeam !== null ? 0 : 1;
+      const f = world.flags[targetIdx];
+      const proj = projectPoint(f.pos.x, f.pos.y + 8.0, f.pos.z);
+      out.push({
+        id: `flag-tt-${targetIdx}`,
+        kind: targetIdx === 0 ? 'flag-ds' : 'flag-be',
+        label: targetIdx === 1 ? 'GRAB ENEMY FLAG' : 'RETURN HOME TO CAP!',
+        distM: Math.round(proj.distM),
+        hp: 1,
+        maxHp: 1,
+        hpRatio: 1,
+        carryingFlag: targetIdx === 0,
+        sx: proj.sx,
+        sy: proj.sy,
+        offscreen: proj.offscreen,
+        edgeAngleRad: proj.edgeAngleRad,
+      });
+
+      if (ghostSample) {
+        const gp = projectPoint(ghostSample.x, ghostSample.y + 3.0, ghostSample.z);
+        if (!gp.offscreen && gp.distM > 5) {
+          out.push({
+            id: 'tt-ghost',
+            kind: 'ghost',
+            label: ghostLabel ? `GHOST · ${ghostLabel}` : 'PB GHOST',
+            distM: Math.round(gp.distM),
+            hp: 1,
+            maxHp: 1,
+            hpRatio: 1,
+            carryingFlag: (ghostSample.flags & 8) !== 0,
+            sx: gp.sx,
+            sy: gp.sy,
+            offscreen: false,
+            edgeAngleRad: 0,
+          });
+        }
+      }
+    } else if (world.config.mode === 'rabbit') {
+      const rf = world.flags[1];
+      if (rf.carrierId !== human.id) {
+        const proj = projectPoint(rf.pos.x, rf.pos.y + 8.0, rf.pos.z);
+        out.push({
+          id: 'flag-rabbit',
+          kind: 'flag-rabbit',
+          label: rf.carrierId !== null ? 'HUNT THE RABBIT' : 'GRAB RABBIT FLAG',
+          distM: Math.round(proj.distM),
+          hp: 1,
+          maxHp: 1,
+          hpRatio: 1,
+          carryingFlag: rf.carrierId !== null,
           sx: proj.sx,
           sy: proj.sy,
           offscreen: proj.offscreen,

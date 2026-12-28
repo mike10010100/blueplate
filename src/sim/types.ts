@@ -12,7 +12,14 @@ export type WeaponId =
   | 'fusion_mortar'
   | 'bxt_sniper';
 export type GrenadeId = 'impact_nitron' | 'frag_grenade';
-export type GameModeId = 'sandbox' | 'ctf' | 'tdm';
+export type GameModeId = 'sandbox' | 'ctf' | 'tdm' | 'rabbit' | 'arena' | 'timetrial';
+export type MapId =
+  | 'katabatic-spire'
+  | 'sunburst-canyon'
+  | 'crossfire-platforms'
+  | 'raindance-basin'
+  | 'crucible-bowl';
+export type BiomeKind = 'alpine' | 'canyon' | 'ocean' | 'highlands' | 'volcanic';
 export type BotDifficulty = 'rookie' | 'veteran' | 'shazbot';
 export type BotRole = 'capper' | 'chaser' | 'duelist' | 'hof';
 
@@ -265,11 +272,34 @@ export interface StaticBox {
   kind: 'base' | 'tower' | 'arch' | 'spire' | 'stand';
 }
 
+export interface MapBiomeTheme {
+  biome: BiomeKind;
+  skyHorizonHex: number;
+  skyMidHex: number;
+  skyZenithHex: number;
+  fogHex: number;
+  fogDensity: number;
+  sunDir: [number, number, number];
+  valleyHex: number;
+  midTerrainHex: number;
+  peakHex: number;
+  rockDarkHex: number;
+  rockLightHex: number;
+  contourHex: number;
+  gridHex: number;
+  propType: 'pine' | 'mesa' | 'pylon' | 'cypress' | 'spire';
+  mountainBaseHex: number;
+  mountainCapHex: number;
+}
+
 export interface MapDefinition {
-  id: string;
+  id: MapId;
   name: string;
   subtitle: string;
   halfExtent: number;
+  theme: MapBiomeTheme;
+  parTimesMs: { gold: number; silver: number; bronze: number };
+  rabbitSpawn: Vec3;
   heightAt(x: number, z: number): number;
   normalAt(x: number, z: number): Vec3;
   flagHome: [Vec3, Vec3];

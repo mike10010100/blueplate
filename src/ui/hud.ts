@@ -1,5 +1,6 @@
 import type { DiscoveredLobby } from '@mike10010100/skymatch';
 import { ARMOR_CLASSES, GRENADES, PACK_LABELS, WEAPONS } from '../content/loadouts';
+import { ALL_MAPS, getMapById } from '../content/maps';
 import {
   applyGamepadPreset,
   applyKeyboardPreset,
@@ -19,18 +20,24 @@ import {
 import type { DualSenseDemoCue, DualSenseStatus } from '../input/dualsenseHaptics';
 import type { TacticalScreenMarker } from '../render/renderer';
 import { len3, MS_TO_KMH } from '../sim/detMath';
+import { formatTimeMs, type TimeTrialPhase } from '../sim/timeTrial';
 import type {
   ArmorClassId,
   BotDifficulty,
   GameModeId,
+  MapDefinition,
+  MapId,
   PackId,
   SimEvent,
   WeaponId,
 } from '../sim/types';
 import type { GameWorld } from '../sim/world';
+import type { LocalPbRecord, RouteLeaderboardEntry } from '../storage/atprotoRoutes';
+import type { DailyRouteChallenge } from '../storage/drandDaily';
 import type { VgsChatEntry, VgsController } from './vgs';
 
 export interface MenuSelection {
+  mapId: MapId;
   mode: GameModeId;
   botsPerTeam: number;
   botDifficulty: BotDifficulty;
@@ -41,11 +48,35 @@ export interface MenuSelection {
   muted: boolean;
 }
 
+export interface TimeTrialHudSnapshot {
+  active: boolean;
+  phase: TimeTrialPhase;
+  elapsedMs: number;
+  grabSplitMs: number;
+  parTimesMs: MapDefinition['parTimesMs'];
+  pbTimeMs: number | null;
+  ghostLabel: string | null;
+  ghostDeltaMs: number | null;
+  dailyLabel: string | null;
+  finishedRun: LocalPbRecord | null;
+  isNewPb: boolean;
+  verifyStatus: 'idle' | 'verifying' | 'verified' | 'invalid';
+  publishStatus: string | null;
+  publishedUri: string | null;
+  shareStatus: string | null;
+}
+
 export interface HudCallbacks {
   onApplyAndPlay: (sel: MenuSelection, restartMatch: boolean) => void;
   onAtprotoSignIn: (handle: string) => Promise<void>;
   onAtprotoSignOut: () => Promise<void>;
   onRefreshSkyMatch: () => Promise<DiscoveredLobby[]>;
+  onRetryTimeTrial: () => void;
+  onPublishRoute: () => Promise<void>;
+  onShareRouteBluesky: () => Promise<void>;
+  onRaceDailyRoute: () => void;
+  onRefreshLeaderboard: (mapId: MapId) => Promise<RouteLeaderboardEntry[]>;
+  onRaceLeaderboardGhost: (entry: RouteLeaderboardEntry) => Promise<void>;
   getBindings: () => ControlBindings;
   onUpdateBindings: (next: ControlBindings) => void;
   onCaptureStateChange: (capturing: boolean) => void;
@@ -100,6 +131,10 @@ export class HudController {
   private atprotoHandle: string | null = null;
   private discoveredLobbies: DiscoveredLobby[] = [];
   private skyMatchStatus = 'SkyMatch ATProto Server Browser ready (Tier 0 Zero-Server)';
+  private dailyRoute: DailyRouteChallenge | null = null;
+  private leaderboardEntries: RouteLeaderboardEntry[] = [];
+  private leaderboardStatus = 'Press Refresh to scan SIM-verified ATProto runs + local PB';
+  private lastTtFinishKey = '';
 
   // Live controller remap capture state
   private capturingAction: GameAction | null = null;
@@ -163,9 +198,16 @@ export class HudController {
   private elReloadFill!: HTMLElement;
   private elScoreDs!: HTMLElement;
   private elScoreBe!: HTMLElement;
+  private elScoreLblDs!: HTMLElement;
+  private elScoreLblBe!: HTMLElement;
   private elFlagDs!: HTMLElement;
   private elFlagBe!: HTMLElement;
   private elModeBadge!: HTMLElement;
+  private elTtPanel!: HTMLElement;
+  private elTtClock!: HTMLElement;
+  private elTtDelta!: HTMLElement;
+  private elTtSteps!: HTMLElement;
+  private elTtFinish!: HTMLElement;
   private elHints!: HTMLElement;
   private elHpText!: HTMLElement;
   private elEnText!: HTMLElement;
@@ -213,6 +255,26 @@ export class HudController {
 
   setAtprotoHandle(handle: string | null): void {
     this.atprotoHandle = handle;
+    if (this.dialog.open && !this.capturingAction) this.renderDialogBody();
+  }
+
+  setDailyRoute(daily: DailyRouteChallenge): void {
+    this.dailyRoute = daily;
+    if (this.dialog.open && this.activeTab === 'atproto' && !this.capturingAction) {
+      this.renderDialogBody();
+    }
+  }
+
+  setLeaderboardEntries(entries: RouteLeaderboardEntry[], status?: string): void {
+    this.leaderboardEntries = entries;
+    if (status) this.leaderboardStatus = status;
+    if (this.dialog.open && this.activeTab === 'atproto' && !this.capturingAction) {
+      this.renderDialogBody();
+    }
+  }
+
+  syncSelection(sel: MenuSelection): void {
+    this.selection = { ...sel, weapons: [...sel.weapons] };
     if (this.dialog.open && !this.capturingAction) this.renderDialogBody();
   }
 
@@ -423,6 +485,8 @@ export class HudController {
     autoSkiActive = false,
     tacticalMarkers: readonly TacticalScreenMarker[] = [],
     projectWorld?: WorldPointProjector,
+    tt?: TimeTrialHudSnapshot,
+    ghostRadarPos?: { x: number; z: number } | null,
   ): void {
     const p = world.getHuman();
     const speedKmh = Math.round(len3(p.vel.x, p.vel.y, p.vel.z) * MS_TO_KMH);
@@ -437,7 +501,7 @@ export class HudController {
     this.updateTacticalMarkers(tacticalMarkers, now);
     this.updateFloatingDamagePopups(projectWorld, now);
     this.updateTargetHealthCard(world, tacticalMarkers, now);
-    this.drawTacticalRadar(world, now);
+    this.drawTacticalRadar(world, now, ghostRadarPos);
 
     // Crisp single-row core flight bar (dynamically adapts to PlayStation / Xbox / Switch / KB+Mouse)
     const bindings = this.callbacks.getBindings();
@@ -521,23 +585,166 @@ export class HudController {
       this.elReloadWrap.style.opacity = '0';
     }
 
-    // Top scoreboard
-    this.elScoreDs.textContent = String(world.teamScores[0]);
-    this.elScoreBe.textContent = String(world.teamScores[1]);
-    this.elModeBadge.textContent = `${world.map.name} · ${world.config.mode.toUpperCase()}`;
+    // Top scoreboard (adapts cleanly for CTF, TDM, Rabbit, Honor Arena, Time Trial & Solo Drones)
+    const modeTag =
+      world.config.mode === 'arena'
+        ? 'HONOR ARENA'
+        : world.config.mode === 'timetrial'
+          ? 'TIME TRIAL'
+          : world.config.mode === 'rabbit'
+            ? `RABBIT · ${world.scoreLimit}`
+            : world.config.mode.toUpperCase();
+    this.elModeBadge.textContent = `${world.map.name.toUpperCase()} · ${modeTag}`;
 
     if (world.config.mode === 'ctf') {
+      this.elFlagDs.style.display = '';
+      this.elFlagBe.style.display = '';
+      this.elScoreLblDs.textContent = 'DS';
+      this.elScoreLblBe.textContent = 'BE';
+      this.elScoreDs.textContent = String(world.teamScores[0]);
+      this.elScoreBe.textContent = String(world.teamScores[1]);
       const f0 = world.flags[0];
       const f1 = world.flags[1];
       this.elFlagDs.textContent = f0.atHome ? 'HOME' : f0.carrierId ? 'TAKEN' : 'DROPPED';
       this.elFlagDs.className = f0.atHome ? 'flag-pill' : 'flag-pill taken';
       this.elFlagBe.textContent = f1.atHome ? 'HOME' : f1.carrierId ? 'TAKEN' : 'DROPPED';
       this.elFlagBe.className = f1.atHome ? 'flag-pill' : 'flag-pill taken';
+    } else if (world.config.mode === 'rabbit') {
+      this.elFlagDs.style.display = '';
+      this.elFlagBe.style.display = '';
+      this.elScoreLblDs.textContent = 'YOU';
+      this.elScoreLblBe.textContent = 'TOP BOT';
+      this.elScoreDs.textContent = String(world.teamScores[0]);
+      this.elScoreBe.textContent = String(world.teamScores[1]);
+      const humanIsRabbit = world.rabbitHolderId === p.id;
+      const rabbitPlayer =
+        world.rabbitHolderId !== null
+          ? world.players.find((pl) => pl.id === world.rabbitHolderId)
+          : undefined;
+      this.elFlagDs.textContent = humanIsRabbit ? '★ YOU ARE RABBIT!' : 'HUNT RABBIT';
+      this.elFlagDs.className = humanIsRabbit ? 'flag-pill taken' : 'flag-pill';
+      this.elFlagBe.textContent = rabbitPlayer
+        ? `RABBIT: ${rabbitPlayer.handle.slice(0, 14)}`
+        : 'FLAG FREE';
+      this.elFlagBe.className = rabbitPlayer ? 'flag-pill taken' : 'flag-pill';
+    } else if (world.config.mode === 'timetrial' && tt) {
+      // Keep top bar ultra-clean & single-line in Time Trial (details live in #bp-tt-panel right below!)
+      this.elFlagDs.style.display = 'none';
+      this.elFlagBe.style.display = 'none';
+      this.elScoreLblDs.textContent = 'GOLD';
+      this.elScoreLblBe.textContent = 'PB';
+      this.elScoreDs.textContent = formatTimeMs(tt.parTimesMs.gold);
+      this.elScoreBe.textContent = tt.pbTimeMs ? formatTimeMs(tt.pbTimeMs) : '—';
+    } else if (world.config.mode === 'arena') {
+      this.elFlagDs.style.display = '';
+      this.elFlagBe.style.display = '';
+      this.elScoreLblDs.textContent = 'DS';
+      this.elScoreLblBe.textContent = 'BE';
+      this.elScoreDs.textContent = String(world.teamScores[0]);
+      this.elScoreBe.textContent = String(world.teamScores[1]);
+      this.elFlagDs.textContent = 'MIDAIR +2';
+      this.elFlagDs.className = 'flag-pill';
+      this.elFlagBe.textContent = 'FUSOR ONLY';
+      this.elFlagBe.className = 'flag-pill';
     } else {
+      this.elFlagDs.style.display = '';
+      this.elFlagBe.style.display = '';
+      this.elScoreLblDs.textContent = 'DS';
+      this.elScoreLblBe.textContent = 'BE';
+      this.elScoreDs.textContent = String(world.teamScores[0]);
+      this.elScoreBe.textContent = String(world.teamScores[1]);
       this.elFlagDs.textContent = `BP ${p.bluePlates}`;
       this.elFlagDs.className = 'flag-pill';
       this.elFlagBe.textContent = `MAX ${Math.round(p.topSpeedKmh)}`;
       this.elFlagBe.className = 'flag-pill';
+    }
+
+    // Time Trial Live Split Clock + Post-Finish Medal Card
+    if (tt?.active && !this.dialog.open) {
+      this.elTtPanel.className = 'tt-hud-panel show';
+      this.elTtClock.textContent = formatTimeMs(tt.elapsedMs);
+      if (tt.ghostDeltaMs !== null && tt.phase !== 'armed') {
+        const sign = tt.ghostDeltaMs <= 0 ? '-' : '+';
+        const sec = (Math.abs(tt.ghostDeltaMs) / 1000).toFixed(2);
+        this.elTtDelta.textContent = `${sign}${sec}s`;
+        this.elTtDelta.className = tt.ghostDeltaMs <= 0 ? 'tt-delta ahead' : 'tt-delta behind';
+        this.elTtDelta.style.display = '';
+      } else {
+        this.elTtDelta.style.display = 'none';
+      }
+      const s1Cls =
+        tt.phase === 'grabbed' || tt.phase === 'finished'
+          ? 'tt-step-done'
+          : tt.phase === 'running'
+            ? 'tt-step-active'
+            : '';
+      const s2Cls =
+        tt.phase === 'finished' ? 'tt-step-done' : tt.phase === 'grabbed' ? 'tt-step-active' : '';
+      const grabStr = tt.grabSplitMs > 0 ? ` (${formatTimeMs(tt.grabSplitMs)})` : '';
+      this.elTtSteps.innerHTML =
+        tt.phase === 'armed'
+          ? '<span class="tt-step-active">MOVE / SKI / JET TO START CLOCK</span><span>·</span><span>[R] RESET</span>'
+          : `<span class="${s1Cls}">1. GRAB FLAG${grabStr}</span><span>→</span><span class="${s2Cls}">2. CAP HOME</span><span>·</span><span>[R] RETRY</span>`;
+
+      if (tt.phase === 'finished' && tt.finishedRun) {
+        const run = tt.finishedRun;
+        const finishKey = `${run.timeMs}:${run.stateHash}:${tt.verifyStatus}:${tt.publishStatus ?? ''}:${tt.publishedUri ?? ''}:${tt.shareStatus ?? ''}:${this.atprotoHandle ?? ''}`;
+        if (finishKey !== this.lastTtFinishKey) {
+          this.lastTtFinishKey = finishKey;
+          const vLabel =
+            tt.verifyStatus === 'verified'
+              ? 'SIM ✓ DETERMINISTIC 120 HZ REPLAY VERIFIED'
+              : tt.verifyStatus === 'verifying'
+                ? 'VERIFYING BP2 REPLAY IN WEB WORKER...'
+                : tt.verifyStatus === 'invalid'
+                  ? 'REPLAY VERIFICATION FAILED'
+                  : 'PACKAGING PROOF...';
+          const pubBtnLabel = tt.publishedUri
+            ? 'PUBLISHED TO ATPROTO ✓'
+            : this.atprotoHandle
+              ? 'PUBLISH TO ATPROTO PDS'
+              : 'SIGN IN (ATPROTO TAB) TO PUBLISH';
+          this.elTtFinish.innerHTML = `
+            <div class="tt-finish-head">
+              <div>
+                <div style="font-size:10px;color:var(--cyan);letter-spacing:0.12em">${escapeHtml(world.map.name.toUpperCase())}${tt.isNewPb ? ' · ★ NEW PERSONAL BEST!' : ''}</div>
+                <div class="tt-finish-time">${formatTimeMs(run.timeMs)}</div>
+              </div>
+              <span class="tt-medal-pill tt-medal-${run.medal}">${run.medal.toUpperCase()}</span>
+            </div>
+            <div class="tt-finish-stats">
+              <div class="tt-stat-box"><span class="tt-stat-lbl">GRAB SPLIT</span><span class="tt-stat-val">${formatTimeMs(run.grabSplitMs)}</span></div>
+              <div class="tt-stat-box"><span class="tt-stat-lbl">TOP SPEED</span><span class="tt-stat-val">${run.topSpeedKmh} KM/H</span></div>
+              <div class="tt-stat-box"><span class="tt-stat-lbl">GOLD PAR</span><span class="tt-stat-val">${formatTimeMs(tt.parTimesMs.gold)}</span></div>
+            </div>
+            <div class="tt-verify-line">${vLabel}</div>
+            ${tt.publishStatus ? `<div style="font-size:11px;color:var(--cyan)">${escapeHtml(tt.publishStatus)}</div>` : ''}
+            ${tt.shareStatus ? `<div style="font-size:11px;color:var(--emerald)">${escapeHtml(tt.shareStatus)}</div>` : ''}
+            <div class="btn-row">
+              <button type="button" class="btn primary" data-tt-retry>RETRY ROUTE [R]</button>
+              <button type="button" class="btn" data-tt-publish${!this.atprotoHandle || tt.publishedUri ? ' disabled' : ''}>${pubBtnLabel}</button>
+              ${tt.publishedUri ? '<button type="button" class="btn selected" data-tt-share>SHARE ON BLUESKY</button>' : ''}
+            </div>
+          `;
+          this.elTtFinish.querySelector('[data-tt-retry]')?.addEventListener('click', () => {
+            this.callbacks.onRetryTimeTrial();
+          });
+          this.elTtFinish.querySelector('[data-tt-publish]')?.addEventListener('click', () => {
+            void this.callbacks.onPublishRoute();
+          });
+          this.elTtFinish.querySelector('[data-tt-share]')?.addEventListener('click', () => {
+            void this.callbacks.onShareRouteBluesky();
+          });
+        }
+        this.elTtFinish.className = 'tt-finish-card show';
+      } else {
+        this.elTtFinish.className = 'tt-finish-card';
+        this.lastTtFinishKey = '';
+      }
+    } else {
+      this.elTtPanel.className = 'tt-hud-panel';
+      this.elTtFinish.className = 'tt-finish-card';
+      this.lastTtFinishKey = '';
     }
 
     // Health & Energy meters
@@ -782,7 +989,9 @@ export class HudController {
       if (m.kind === 'ally') {
         const showName = !m.offscreen && m.distM < 65;
         el.innerHTML = `<div class="iff-ally-dot"></div>${showName ? `<div class="iff-dist">${m.distM}m</div>` : ''}`;
-      } else if (m.kind === 'flag-ds' || m.kind === 'flag-be') {
+      } else if (m.kind === 'ghost') {
+        el.innerHTML = `<div class="iff-ghost-tag">${escapeHtml(m.label)} · ${m.distM}m</div>`;
+      } else if (m.kind === 'flag-ds' || m.kind === 'flag-be' || m.kind === 'flag-rabbit') {
         const arrow = m.offscreen
           ? `<div class="iff-edge-arrow" style="transform:rotate(${((m.edgeAngleRad * 180) / Math.PI + 90).toFixed(1)}deg)">▲</div>`
           : '';
@@ -826,7 +1035,11 @@ export class HudController {
     }
   }
 
-  private drawTacticalRadar(world: GameWorld, nowMs: number): void {
+  private drawTacticalRadar(
+    world: GameWorld,
+    nowMs: number,
+    ghostRadarPos?: { x: number; z: number } | null,
+  ): void {
     const ctx = this.radarCtx;
     if (!ctx) return;
     const size = this.elRadarCanvas.width;
@@ -890,8 +1103,8 @@ export class HudController {
       };
     };
 
-    // CTF Flags
-    if (world.config.mode === 'ctf') {
+    // CTF / Time Trial / Golden Rabbit Flags + Holographic Ghost
+    if (world.config.mode === 'ctf' || world.config.mode === 'timetrial') {
       for (let t = 0; t < 2; t++) {
         const f = world.flags[t as 0 | 1];
         const pt = toRadar(f.pos.x, f.pos.z);
@@ -901,6 +1114,23 @@ export class HudController {
         ctx.fillRect(pt.x - 3.5, pt.y - 3.5, 7, 7);
         ctx.strokeRect(pt.x - 3.5, pt.y - 3.5, 7, 7);
       }
+    } else if (world.config.mode === 'rabbit') {
+      const rf = world.flags[1];
+      const pt = toRadar(rf.pos.x, rf.pos.z);
+      ctx.fillStyle = '#ffcf33';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.4;
+      ctx.fillRect(pt.x - 4.5, pt.y - 4.5, 9, 9);
+      ctx.strokeRect(pt.x - 4.5, pt.y - 4.5, 9, 9);
+    }
+
+    if (ghostRadarPos) {
+      const gpt = toRadar(ghostRadarPos.x, ghostRadarPos.z);
+      ctx.beginPath();
+      ctx.arc(gpt.x, gpt.y, 4.5, 0, Math.PI * 2);
+      ctx.strokeStyle = '#4df8ff';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
     }
 
     // Practice Drones
@@ -991,10 +1221,20 @@ export class HudController {
       </div>
 
       <div class="hud-top">
-        <div class="score-team ds"><span>DS</span><span class="score-num" id="bp-score-ds">0</span><span class="flag-pill" id="bp-flag-ds">HOME</span></div>
+        <div class="score-team ds"><span id="bp-score-lbl-ds">DS</span><span class="score-num" id="bp-score-ds">0</span><span class="flag-pill" id="bp-flag-ds">HOME</span></div>
         <div class="hud-mode-badge" id="bp-mode-badge">KATABATIC SPIRE · CTF</div>
-        <div class="score-team be"><span class="flag-pill" id="bp-flag-be">HOME</span><span class="score-num" id="bp-score-be">0</span><span>BE</span></div>
+        <div class="score-team be"><span class="flag-pill" id="bp-flag-be">HOME</span><span class="score-num" id="bp-score-be">0</span><span id="bp-score-lbl-be">BE</span></div>
       </div>
+
+      <div class="tt-hud-panel" id="bp-tt-panel">
+        <div class="tt-clock-row">
+          <div class="tt-clock" id="bp-tt-clock">00:00.00</div>
+          <div class="tt-delta" id="bp-tt-delta" style="display:none"></div>
+        </div>
+        <div class="tt-step-row" id="bp-tt-steps"></div>
+      </div>
+
+      <div class="tt-finish-card" id="bp-tt-finish"></div>
 
       <div class="target-hp-card" id="bp-target-card">
         <div class="target-hp-head">
@@ -1080,9 +1320,16 @@ export class HudController {
     this.elReloadFill = this.hudRoot.querySelector('#bp-reload-fill') as HTMLElement;
     this.elScoreDs = this.hudRoot.querySelector('#bp-score-ds') as HTMLElement;
     this.elScoreBe = this.hudRoot.querySelector('#bp-score-be') as HTMLElement;
+    this.elScoreLblDs = this.hudRoot.querySelector('#bp-score-lbl-ds') as HTMLElement;
+    this.elScoreLblBe = this.hudRoot.querySelector('#bp-score-lbl-be') as HTMLElement;
     this.elFlagDs = this.hudRoot.querySelector('#bp-flag-ds') as HTMLElement;
     this.elFlagBe = this.hudRoot.querySelector('#bp-flag-be') as HTMLElement;
     this.elModeBadge = this.hudRoot.querySelector('#bp-mode-badge') as HTMLElement;
+    this.elTtPanel = this.hudRoot.querySelector('#bp-tt-panel') as HTMLElement;
+    this.elTtClock = this.hudRoot.querySelector('#bp-tt-clock') as HTMLElement;
+    this.elTtDelta = this.hudRoot.querySelector('#bp-tt-delta') as HTMLElement;
+    this.elTtSteps = this.hudRoot.querySelector('#bp-tt-steps') as HTMLElement;
+    this.elTtFinish = this.hudRoot.querySelector('#bp-tt-finish') as HTMLElement;
     this.elHints = this.hudRoot.querySelector('#bp-hints') as HTMLElement;
     this.elHpText = this.hudRoot.querySelector('#bp-hp-text') as HTMLElement;
     this.elEnText = this.hudRoot.querySelector('#bp-en-text') as HTMLElement;
@@ -1268,15 +1515,38 @@ export class HudController {
 
     const modernKb = b.rmbAction === 'ski';
 
+    const modeLabels: Record<GameModeId, string> = {
+      ctf: '5v5 CTF',
+      tdm: '5v5 TDM',
+      rabbit: 'RABBIT FFA',
+      arena: 'HONOR ARENA',
+      timetrial: 'TIME TRIAL',
+      sandbox: 'SOLO DRONES',
+    };
+
+    const biomeDotHex = (m: MapDefinition): string =>
+      `#${m.theme.contourHex.toString(16).padStart(6, '0')}`;
+
     return `
       <div class="modal-grid two-col">
         <section class="card">
-          <h2>Match Setup</h2>
-          <div class="btn-row" style="margin-bottom:12px">
-            ${(['ctf', 'tdm', 'sandbox'] as GameModeId[])
+          <h2>5-Map Biome Pack</h2>
+          <div class="map-grid">
+            ${ALL_MAPS.map(
+              (m) => `
+              <button type="button" class="btn map-btn${this.selection.mapId === m.id ? ' selected' : ''}" data-map="${m.id}" data-focus-id="map-${m.id}">
+                <span class="map-btn-top"><span class="map-dot" style="background:${biomeDotHex(m)}"></span>${escapeHtml(m.name)}</span>
+                <span class="map-btn-sub">${escapeHtml(m.theme.biome.toUpperCase())} · GOLD ${formatTimeMs(m.parTimesMs.gold)}</span>
+              </button>`,
+            ).join('')}
+          </div>
+
+          <h2>Game Mode</h2>
+          <div class="btn-row" style="margin-bottom:10px">
+            ${(['ctf', 'tdm', 'rabbit', 'arena', 'timetrial', 'sandbox'] as GameModeId[])
               .map(
                 (m) =>
-                  `<button type="button" class="btn${this.selection.mode === m ? ' selected' : ''}" data-mode="${m}" data-focus-id="mode-${m}">${m === 'ctf' ? '5v5 CTF' : m === 'tdm' ? '5v5 TDM' : 'SOLO DRONES'}</button>`,
+                  `<button type="button" class="btn${this.selection.mode === m ? ' selected' : ''}" data-mode="${m}" data-focus-id="mode-${m}">${modeLabels[m]}</button>`,
               )
               .join('')}
           </div>
@@ -1298,18 +1568,6 @@ export class HudController {
             <button type="button" class="btn selected" data-toggle-kb-preset data-focus-id="toggle-kb-preset">
               ${modernKb ? 'KB: SPACE JET / SHIFT DIVE' : 'KB: CLASSIC TRIBES (SPACE SKI)'}
             </button>
-          </div>
-
-          <h2 style="margin-top:16px">How To Fly (Quick Guide)</h2>
-          <div class="controls-grid">
-            <div><strong>${escapeHtml(fmt('jet'))} / ${modernKb ? 'SPACE' : 'RMB'}</strong> Jetpack UP</div>
-            <div><strong>${escapeHtml(fmt('downjet'))} / SHIFT</strong> Downjet DOWN</div>
-            <div><strong>${escapeHtml(fmt('toggleSki'))} / Z</strong> Toggle Auto-Ski</div>
-            <div><strong>${escapeHtml(fmt('ski'))} / ${modernKb ? 'RMB·CTRL' : 'SPACE'}</strong> Hold Ski</div>
-            <div><strong>${escapeHtml(fmt('fire'))} / LMB</strong> Fire Weapon</div>
-            <div><strong>${escapeHtml(fmt('grenade'))} / G</strong> Nitron / Frag</div>
-            <div><strong>${escapeHtml(fmt('jump'))} / C</strong> Jump / Hop</div>
-            <div><strong>${escapeHtml(fmt('swapWeapon'))} / 1-2</strong> Swap Weapon</div>
           </div>
         </section>
 
@@ -1360,6 +1618,18 @@ export class HudController {
                   .join('')}
               </select>
             </label>
+          </div>
+
+          <h2 style="margin-top:12px">How To Fly (Quick Guide)</h2>
+          <div class="controls-grid">
+            <div><strong>${escapeHtml(fmt('jet'))} / ${modernKb ? 'SPACE' : 'RMB'}</strong> Jetpack UP</div>
+            <div><strong>${escapeHtml(fmt('downjet'))} / SHIFT</strong> Downjet DOWN</div>
+            <div><strong>${escapeHtml(fmt('toggleSki'))} / Z</strong> Toggle Auto-Ski</div>
+            <div><strong>${escapeHtml(fmt('ski'))} / ${modernKb ? 'RMB·CTRL' : 'SPACE'}</strong> Hold Ski</div>
+            <div><strong>${escapeHtml(fmt('fire'))} / LMB</strong> Fire Weapon</div>
+            <div><strong>${escapeHtml(fmt('grenade'))} / G</strong> Nitron / Frag</div>
+            <div><strong>${escapeHtml(fmt('jump'))} / C</strong> Jump / Hop</div>
+            <div><strong>${escapeHtml(fmt('swapWeapon'))} / 1-2</strong> Swap Weapon</div>
           </div>
         </section>
       </div>
@@ -1590,8 +1860,50 @@ export class HudController {
   }
 
   private renderAtprotoTab(): string {
+    const activeMap = getMapById(this.selection.mapId);
+    const dailyMap = this.dailyRoute ? getMapById(this.dailyRoute.mapId) : null;
+
     return `
+      ${
+        this.dailyRoute && dailyMap
+          ? `<div class="daily-card">
+               <div>
+                 <div style="font-family:var(--font-mono);font-size:10.5px;color:var(--amber);font-weight:800;letter-spacing:0.1em">TODAY'S DRAND DAILY ROUTE · ${escapeHtml(this.dailyRoute.dateKey)} (${this.dailyRoute.source === 'drand' ? `BEACON #${this.dailyRoute.round}` : 'OFFLINE SEED'})</div>
+                 <div style="font-family:var(--font-mono);font-size:14px;font-weight:800;margin-top:3px">${escapeHtml(dailyMap.name)} · ${ARMOR_CLASSES[this.dailyRoute.armorClass].name.toUpperCase()} + ${PACK_LABELS[this.dailyRoute.pack].name.toUpperCase()}</div>
+               </div>
+               <button type="button" class="btn primary" data-race-daily data-focus-id="btn-race-daily">RACE DAILY ROUTE</button>
+             </div>`
+          : ''
+      }
+
       <div class="modal-grid two-col">
+        <section class="card">
+          <h2>ATProto Route Leaderboard (${escapeHtml(activeMap.name)})</h2>
+          <div class="btn-row" style="margin-bottom:8px">
+            <button type="button" class="btn" data-lb-refresh data-focus-id="btn-lb-refresh">Scan &amp; Verify ATProto Runs</button>
+          </div>
+          <p class="pack-desc" style="margin-top:0">${escapeHtml(this.leaderboardStatus)}</p>
+          ${
+            this.leaderboardEntries.length > 0
+              ? `<div class="lb-table">
+                  ${this.leaderboardEntries
+                    .slice(0, 6)
+                    .map(
+                      (e, idx) => `
+                    <div class="lb-row">
+                      <span><strong>#${idx + 1}</strong> ${escapeHtml(e.handle.slice(0, 20))} · <strong>${formatTimeMs(e.record.timeMs)}</strong> (${e.record.medal.toUpperCase()})</span>
+                      <span class="btn-row" style="gap:5px;align-items:center">
+                        ${e.verified === 'verified' ? '<span class="lb-sim-ok">SIM ✓</span>' : '<span class="lb-sim-bad">UNVERIFIED</span>'}
+                        <button type="button" class="btn" style="padding:3px 7px;font-size:10px" data-race-ghost-idx="${idx}" data-focus-id="lb-ghost-${idx}">RACE GHOST</button>
+                      </span>
+                    </div>`,
+                    )
+                    .join('')}
+                 </div>`
+              : ''
+          }
+        </section>
+
         <section class="card">
           <h2>Bluesky Identity (ATProto OAuth 2.1)</h2>
           ${
@@ -1608,20 +1920,18 @@ export class HudController {
                    <button type="button" class="btn primary" data-at-signin data-focus-id="btn-at-signin">Sign in with Bluesky</button>
                  </div>`
           }
-          <p class="pack-desc">Your ATProto handle displays in-game on killfeeds, IFF badges, and SkyMatch lobbies without any central game server.</p>
-        </section>
+          <p class="pack-desc">Publish SIM-verified Time Trials (<code>com.mike10010100.blueplate.route</code>) directly to your own PDS and share 1-click ghost challenges on Bluesky.</p>
 
-        <section class="card">
-          <h2>SkyMatch Decentralized Server Browser</h2>
+          <h2 style="margin-top:14px">SkyMatch Decentralized Server Browser</h2>
           <div class="btn-row" style="margin-bottom:8px">
             <button type="button" class="btn" data-skymatch-scan data-focus-id="btn-skymatch-scan">Scan Live ATProto Lobbies</button>
           </div>
-          <p class="pack-desc">${escapeHtml(this.skyMatchStatus)}</p>
+          <p class="pack-desc" style="margin-top:0">${escapeHtml(this.skyMatchStatus)}</p>
           ${
             this.discoveredLobbies.length > 0
-              ? `<div style="margin-top:10px;font-family:var(--font-mono);font-size:11px">
+              ? `<div style="margin-top:8px;font-family:var(--font-mono);font-size:11px">
                   ${this.discoveredLobbies
-                    .slice(0, 6)
+                    .slice(0, 5)
                     .map(
                       (l) =>
                         `<div>• ${escapeHtml(l.record.hostHandle)} · ${escapeHtml(l.record.mode.toUpperCase())} (${l.record.playerCount}/${l.record.maxPlayers})</div>`,
@@ -1645,19 +1955,23 @@ export class HudController {
         : null);
     const prevScrollTop = this.dialog.querySelector<HTMLElement>('.modal-shell')?.scrollTop ?? 0;
 
-    const modeLabel =
-      this.selection.mode === 'ctf'
-        ? '5v5 CTF'
-        : this.selection.mode === 'tdm'
-          ? '5v5 TDM'
-          : 'SOLO DRONES';
+    const modeLabels: Record<GameModeId, string> = {
+      ctf: '5v5 CTF',
+      tdm: '5v5 TDM',
+      rabbit: 'RABBIT FFA',
+      arena: 'HONOR ARENA',
+      timetrial: 'TIME TRIAL',
+      sandbox: 'SOLO DRONES',
+    };
+    const modeLabel = modeLabels[this.selection.mode];
+    const activeMap = getMapById(this.selection.mapId);
 
     this.dialog.innerHTML = `
       <div class="modal-shell">
         <div class="modal-header">
           <div>
             <h1 class="brand-title" id="bp-menu-title">BLUEPLATE</h1>
-            <p class="brand-sub">Katabatic Spire · Alpine Ski &amp; Downjet Arena</p>
+            <p class="brand-sub">${escapeHtml(activeMap.name)} · ${escapeHtml(activeMap.subtitle)}</p>
           </div>
           <form method="dialog">
             <button class="btn primary" value="deploy" data-focus-id="btn-deploy" autofocus>PLAY · ${modeLabel}</button>
@@ -1741,11 +2055,48 @@ export class HudController {
       });
     });
 
+    this.dialog.querySelectorAll<HTMLButtonElement>('[data-map]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.map as MapId;
+        this.selection.mapId = id;
+        this.renderDialogBody(`map-${id}`);
+      });
+    });
+
     this.dialog.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const m = btn.dataset.mode as GameModeId;
         this.selection.mode = m;
         this.renderDialogBody(`mode-${m}`);
+      });
+    });
+
+    this.dialog.querySelector('[data-race-daily]')?.addEventListener('click', () => {
+      this.callbacks.onRaceDailyRoute();
+    });
+
+    this.dialog.querySelector('[data-lb-refresh]')?.addEventListener('click', async () => {
+      this.leaderboardStatus = 'Scanning Bluesky Relay & verifying BP2 proofs in Web Worker...';
+      this.renderDialogBody('btn-lb-refresh');
+      try {
+        const list = await this.callbacks.onRefreshLeaderboard(this.selection.mapId);
+        this.leaderboardEntries = list;
+        this.leaderboardStatus =
+          list.length > 0
+            ? `Loaded ${list.length} run(s) (${list.filter((e) => e.verified === 'verified').length} SIM ✓ verified)`
+            : 'No runs recorded for this map yet — set the first Time Trial PB!';
+      } catch (err) {
+        this.leaderboardStatus = err instanceof Error ? err.message : 'Leaderboard scan failed';
+      }
+      this.renderDialogBody('btn-lb-refresh');
+    });
+
+    this.dialog.querySelectorAll<HTMLButtonElement>('[data-race-ghost-idx]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = Number(btn.dataset.raceGhostIdx);
+        const entry = this.leaderboardEntries[idx];
+        if (!entry) return;
+        await this.callbacks.onRaceLeaderboardGhost(entry);
       });
     });
 

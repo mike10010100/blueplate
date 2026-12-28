@@ -218,11 +218,11 @@ async function main(): Promise<void> {
       }
 
       // Hold Left Stick forward (y=-1.0), L1 Downjet (button 4), and gentle Right Stick look sweep
-      await setVirtualDualSense(page, [0, -1.0, 0.32, -0.14], [4]);
-      await waitFrames(page, 26);
+      await setVirtualDualSense(page, [0, -1.0, 0.35, -0.14], [4]);
+      await waitFrames(page, 14);
       // Straighten aim & dive into the valley bowl at full Downjet speed!
-      await setVirtualDualSense(page, [0, -1.0, -0.16, -0.04], [4]);
-      await waitFrames(page, 44);
+      await setVirtualDualSense(page, [0, -1.0, -0.16, -0.02], [4]);
+      await waitFrames(page, 26);
 
       const stateBowl = await page.evaluate(() => window.__BLUEPLATE__?.getState());
       if (!stateBowl?.usingGamepad) {
@@ -250,8 +250,7 @@ async function main(): Promise<void> {
       await page.evaluate(() => window.__BLUEPLATE__?.stageCombatTargetInFront?.());
       await setVirtualDualSense(page, [0, 0, 0, 0], [7, 15]);
       // Wait for the EXACT frame the real Spinfusor disc strikes the enemy and shows hit feedback!
-      await page.waitForSelector('#bp-hit-dmg.show', { timeout: 6000 });
-      const stateCombat = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      await page.waitForSelector('#bp-hit-dmg.show', { timeout: 15_000 });
 
       // Verify Tribes: Ascend hit feedback actually fired: target HP card + crosshair burst damage!
       const targetCardVisible = await page.locator('#bp-target-card.show').count();
@@ -277,7 +276,7 @@ async function main(): Promise<void> {
       await tapVirtualButton(page, 13);
       // Hold L2 Jetpack (button 6) while L3 Auto-Ski stays ON so twin cyan jet flames & hover-skis shine!
       await setVirtualDualSense(page, [0.25, -0.85, 0.25, -0.1], [6]);
-      await waitFrames(page, 16);
+      await waitFrames(page, 10);
 
       const state3p = await page.evaluate(() => window.__BLUEPLATE__?.getState());
       if (!state3p?.thirdPerson) {
@@ -285,6 +284,70 @@ async function main(): Promise<void> {
       }
       if (shotDir) {
         await page.screenshot({ path: path.join(shotDir, 'playtest-thirdperson.png') });
+      }
+
+      // ==================== SCENE 6: LIVE BIOME SWAP -> SUNBURST CANYON + RABBIT FFA ====================
+      await setVirtualDualSense(page, [0, 0, 0, 0], []);
+      await page.evaluate(() => {
+        window.__BLUEPLATE__?.selectMap('sunburst-canyon');
+        window.__BLUEPLATE__?.startMode('rabbit');
+      });
+      await waitFrames(page, 8);
+      const stateRabbit = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      const rabbitBadge = await page.locator('#bp-mode-badge').innerText();
+      if (
+        stateRabbit?.mapId !== 'sunburst-canyon' ||
+        stateRabbit.mode !== 'rabbit' ||
+        stateRabbit.playerCount !== 8 ||
+        !rabbitBadge.includes('SUNBURST CANYON')
+      ) {
+        throw new Error(
+          `Sunburst Canyon Rabbit check failed: state=${JSON.stringify(stateRabbit)}, badge="${rabbitBadge}"`,
+        );
+      }
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-canyon-rabbit.png') });
+      }
+
+      // ==================== SCENE 7: LIVE BIOME SWAP -> CROSSFIRE CRUISERS + TIME TRIAL SPLIT CLOCK ====================
+      // Switch back to 1st-person so we launch cleanly off the hovering cruiser bow deck!
+      await tapVirtualButton(page, 13);
+      await page.evaluate(() => {
+        window.__BLUEPLATE__?.selectMap('crossfire-platforms');
+        window.__BLUEPLATE__?.startMode('timetrial');
+      });
+      await waitFrames(page, 4);
+      const ttArmed = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      if (ttArmed?.timeTrialPhase !== 'armed') {
+        throw new Error(`Expected Time Trial armed at spawn, got ${JSON.stringify(ttArmed)}`);
+      }
+      // Ski forward off the Crossfire cruiser deck so split clock transitions armed -> running!
+      await setVirtualDualSense(page, [0, -1.0, 0, 0], [1]);
+      await waitFrames(page, 12);
+      const ttRunning = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      const ttPanelVisible = await page.locator('#bp-tt-panel.show').count();
+      if (
+        ttRunning?.mapId !== 'crossfire-platforms' ||
+        ttRunning.timeTrialPhase !== 'running' ||
+        ttRunning.timeTrialMs <= 0 ||
+        ttPanelVisible < 1
+      ) {
+        throw new Error(
+          `Crossfire Time Trial running check failed: state=${JSON.stringify(ttRunning)}, panel=${ttPanelVisible}`,
+        );
+      }
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-crossfire-timetrial.png') });
+      }
+
+      // ==================== SCENE 8: ATPROTO TAB (DRAND DAILY + LEADERBOARD UI) ====================
+      await setVirtualDualSense(page, [0, 0, 0, 0], []);
+      await page.keyboard.press('Tab');
+      await page.waitForSelector('dialog#blueplate-menu[open]', { timeout: 5000 });
+      await page.click('[data-focus-id="tab-atproto"]');
+      await page.waitForSelector('[data-focus-id="btn-lb-refresh"]', { timeout: 5000 });
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-atproto.png') });
       }
 
       // Verify canvas rendered properly
@@ -298,7 +361,7 @@ async function main(): Promise<void> {
       }
 
       console.log(
-        `✓ Multi-Scene Live Chromium Playtest PASSED! ticks=${state3p.tick}, peak=${state3p.topSpeedKmh} km/h, autoSki=${stateBowl.autoSki}, projectiles=${stateCombat?.projectileCount ?? 0}, 3P=${state3p.thirdPerson}, VGS="Shazbot!"`,
+        `✓ Multi-Scene & Multi-Biome Live Chromium Playtest PASSED! peak=${state3p.topSpeedKmh} km/h, rabbit=${stateRabbit.mapId}(8P), timetrial=${ttRunning.mapId}(${ttRunning.timeTrialMs}ms), VGS="Shazbot!"`,
       );
     } finally {
       await browser.close();

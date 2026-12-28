@@ -7,6 +7,7 @@ import {
   stepDrones,
   stepFlags,
   stepProjectiles,
+  stepRabbitFlag,
   throwGrenade,
 } from './combat';
 import { clamp, DetRng, SIM_DT } from './detMath';
@@ -68,6 +69,8 @@ export class GameWorld {
   teamScores: [number, number] = [0, 0];
   scoreLimit = 5;
   matchWinner: TeamId | null = null;
+  rabbitHolderId: number | null = null;
+  rabbitWinnerHandle: string | null = null;
   events: SimEvent[] = [];
 
   private nextProjId = 1;
@@ -87,9 +90,20 @@ export class GameWorld {
       inheritanceOverride: config.inheritanceOverride,
     };
     this.rng = new DetRng(this.config.seed);
-    this.scoreLimit = this.config.mode === 'ctf' ? 5 : 25;
+    this.scoreLimit =
+      this.config.mode === 'ctf'
+        ? 5
+        : this.config.mode === 'arena'
+          ? 15
+          : this.config.mode === 'rabbit'
+            ? 150
+            : 25;
 
     this.flags = [this.makeFlag(0), this.makeFlag(1)];
+    if (this.config.mode === 'rabbit') {
+      this.flags[1].homePos = { ...this.map.rabbitSpawn };
+      this.flags[1].pos = { ...this.map.rabbitSpawn };
+    }
     this.setupEntities();
   }
 
@@ -114,6 +128,15 @@ export class GameWorld {
     this.drones = [];
     this.teamScores = [0, 0];
     this.matchWinner = null;
+    this.rabbitHolderId = null;
+    this.rabbitWinnerHandle = null;
+
+    const honorWeapons = (cls: ArmorClassId): [WeaponId, WeaponId] =>
+      cls === 'heavy'
+        ? ['heavy_spinfusor', 'heavy_spinfusor']
+        : cls === 'medium'
+          ? ['spinfusor', 'bolt_launcher']
+          : ['light_spinfusor', 'bolt_launcher'];
 
     // Human player is always ID 1 on Team 0 (Diamond Sword)
     const human = this.createPlayer({
@@ -122,14 +145,21 @@ export class GameWorld {
       isHuman: true,
       armorClass: this.config.humanClass,
       pack: this.config.humanPack,
-      weapons: this.config.humanWeapons,
+      weapons:
+        this.config.mode === 'arena'
+          ? honorWeapons(this.config.humanClass)
+          : this.config.humanWeapons,
       botRole: 'capper',
       spawnIdx: 0,
     });
     this.players.push(human);
 
+    if (this.config.mode === 'timetrial') {
+      // Solo Flag-Route Time Trial: pure player + Enemy Flag -> Home Stand!
+      return;
+    }
+
     if (this.config.mode === 'sandbox') {
-      // Spawn floating midair practice drones across Katabatic bowls!
       this.drones = this.map.droneAnchors.map((anchor, idx) => ({
         id: idx + 1,
         anchorPos: { ...anchor },
@@ -146,16 +176,37 @@ export class GameWorld {
       return;
     }
 
-    // Spawn balanced bot teams (friendly bots = botsPerTeam - 1, enemy bots = botsPerTeam)
-    const count = clamp(this.config.botsPerTeam, 1, 8);
+    if (this.config.mode === 'rabbit') {
+      // 8-player Free-For-All Rabbit (human + 7 agile hunting bots on Team 1 so enemies always read red!)
+      for (let i = 0; i < 7; i++) {
+        const cls: ArmorClassId = i % 3 === 0 ? 'medium' : 'light';
+        this.players.push(
+          this.createPlayer({
+            handle: `[BOT] ${BOT_NAMES[1][i % BOT_NAMES[1].length]}`,
+            team: 1,
+            isHuman: false,
+            armorClass: cls,
+            pack: 'downjet',
+            botRole: 'capper',
+            spawnIdx: i + 1,
+          }),
+        );
+      }
+      return;
+    }
+
+    // Spawn balanced bot teams (3v3 for Honor Arena, configurable botsPerTeam for CTF/TDM)
+    const count = this.config.mode === 'arena' ? 3 : clamp(this.config.botsPerTeam, 1, 8);
     for (let i = 1; i < count; i++) {
       const role = ROLE_ROTATION[i % ROLE_ROTATION.length];
+      const cls: ArmorClassId = this.config.mode === 'arena' ? 'light' : ROLE_CLASS[role];
       this.players.push(
         this.createPlayer({
           handle: `[BOT] ${BOT_NAMES[0][(i - 1) % BOT_NAMES[0].length]}`,
           team: 0,
           isHuman: false,
-          armorClass: ROLE_CLASS[role],
+          armorClass: cls,
+          weapons: this.config.mode === 'arena' ? honorWeapons(cls) : undefined,
           botRole: role,
           spawnIdx: i,
         }),
@@ -163,12 +214,14 @@ export class GameWorld {
     }
     for (let i = 0; i < count; i++) {
       const role = ROLE_ROTATION[i % ROLE_ROTATION.length];
+      const cls: ArmorClassId = this.config.mode === 'arena' ? 'light' : ROLE_CLASS[role];
       this.players.push(
         this.createPlayer({
           handle: `[BOT] ${BOT_NAMES[1][i % BOT_NAMES[1].length]}`,
           team: 1,
           isHuman: false,
-          armorClass: ROLE_CLASS[role],
+          armorClass: cls,
+          weapons: this.config.mode === 'arena' ? honorWeapons(cls) : undefined,
           botRole: role,
           spawnIdx: i,
         }),
@@ -307,20 +360,29 @@ export class GameWorld {
       drones: this.drones,
       events: frameEvents,
       timeSec: this.timeSec,
+      freeForAll: this.config.mode === 'rabbit',
       inheritanceOverride: this.config.inheritanceOverride,
       nextProjectileId: () => this.nextProjId++,
       onPlayerKilled: (victim, killer, weaponId, isMidair) => {
+        const wasRabbit = this.config.mode === 'rabbit' && victim.carryingFlagTeam !== null;
         victim.alive = false;
         victim.deaths++;
-        victim.respawnTimer = 3.2;
+        victim.respawnTimer = this.config.mode === 'arena' ? 2.2 : 3.2;
         if (victim.carryingFlagTeam !== null) {
-          dropPlayerFlag(victim, ctx, 4);
+          dropPlayerFlag(victim, ctx, wasRabbit ? 14 : 4);
         }
         if (killer) {
           killer.kills++;
-          killer.score += isMidair ? 350 : 150;
+          if (this.config.mode === 'rabbit') {
+            killer.score += wasRabbit ? 25 : 5;
+          } else {
+            killer.score += isMidair ? 350 : 150;
+          }
           if (this.config.mode === 'tdm') {
             this.teamScores[killer.team]++;
+          } else if (this.config.mode === 'arena') {
+            // Honor-Fusor Arena: midair direct kills score +2, ground kills score +1!
+            this.teamScores[killer.team] += isMidair ? 2 : 1;
           }
         }
         frameEvents.push({
@@ -402,13 +464,38 @@ export class GameWorld {
     // 3. Step projectiles, splash impulse & combat hits
     stepProjectiles(dt, ctx);
 
-    // 4. Step CTF flags
-    if (this.config.mode === 'ctf') {
+    // 4. Step Flags (CTF, Time Trial, or Golden Rabbit!)
+    if (this.config.mode === 'ctf' || this.config.mode === 'timetrial') {
       stepFlags(dt, this.flags, this.players, this.map, this.teamScores, this.timeSec, frameEvents);
+    } else if (this.config.mode === 'rabbit') {
+      this.rabbitHolderId = stepRabbitFlag(
+        dt,
+        this.flags[1],
+        this.players,
+        this.map,
+        this.timeSec,
+        frameEvents,
+      );
+      // Mirror human score vs top bot score into teamScores for top HUD display
+      const humanScore = Math.floor(this.getHuman().score);
+      let topBotScore = 0;
+      let leader = this.getHuman();
+      for (const pl of this.players) {
+        if (pl.score > leader.score) leader = pl;
+        if (pl.isBot && pl.score > topBotScore) topBotScore = Math.floor(pl.score);
+      }
+      this.teamScores = [humanScore, topBotScore];
+      if (leader.score >= this.scoreLimit && !this.rabbitWinnerHandle) {
+        this.rabbitWinnerHandle = leader.handle;
+        this.matchWinner = leader.team;
+      }
     }
 
-    // Check win condition (non-sandbox)
-    if (this.config.mode !== 'sandbox' && this.matchWinner === null) {
+    // Check win condition (CTF / TDM / Arena)
+    if (
+      (this.config.mode === 'ctf' || this.config.mode === 'tdm' || this.config.mode === 'arena') &&
+      this.matchWinner === null
+    ) {
       if (this.teamScores[0] >= this.scoreLimit) this.matchWinner = 0;
       else if (this.teamScores[1] >= this.scoreLimit) this.matchWinner = 1;
     }

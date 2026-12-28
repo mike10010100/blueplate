@@ -4,20 +4,21 @@ import type { MapDefinition, StaticBox } from '../sim/types';
 import { createFacetAlloyMaterial } from './shaders';
 
 export interface AnimatedWorldProps {
+  root: THREE.Group;
   radarDishes: THREE.Object3D[];
   holoRings: THREE.Object3D[];
 }
 
 /**
- * Build rich architectural sci-fi structures (Diamond Sword & Blood Eagle bases,
- * vaulted Katabatic Spire Arch, octagonal flag stands, radar towers),
- * PLUS instanced snow-dusted alpine pines, faceted glacier boulders, glowing
- * flanking ski-route slalom pylons, and a dramatic 360° mountain skyline ring!
+ * Build rich architectural sci-fi structures, biome-specific vegetation/monoliths,
+ * instanced boulders, glowing ski-route slalom pylons, and a 360° distant mountain ring
+ * inside a single disposable `THREE.Group` so live map switching is instant & leak-free!
  */
 export function buildKatabaticWorldProps(
   scene: THREE.Scene,
   map: MapDefinition,
 ): AnimatedWorldProps {
+  const root = new THREE.Group();
   const radarDishes: THREE.Object3D[] = [];
   const holoRings: THREE.Object3D[] = [];
 
@@ -39,25 +40,26 @@ export function buildKatabaticWorldProps(
 
   // 1. Sculpted Architectural Structures matching collision AABBs
   for (const s of map.structures) {
-    buildSculptedStructure(scene, s, alloyDark, alloyMid, alloyLight, radarDishes, holoRings);
+    buildSculptedStructure(root, s, alloyDark, alloyMid, alloyLight, radarDishes, holoRings);
   }
 
-  // 2. Flanking Ski-Route Glowing Guide Pylons (visual landmarks for carving at 260+ km/h!)
+  // 2. Flanking Ski-Route Glowing Guide Pylons scaled to map extent
+  const sc = map.halfExtent / 560;
   const pylonCoords: Array<[number, number, number]> = [
-    [-168, 220, 0x38e8ff],
-    [168, 220, 0x38e8ff],
-    [-172, 110, 0x38e8ff],
-    [172, 110, 0x38e8ff],
-    [-172, 0, 0x62f7ff],
-    [172, 0, 0x62f7ff],
-    [-172, -110, 0xff4d6d],
-    [172, -110, 0xff4d6d],
-    [-168, -220, 0xff4d6d],
-    [168, -220, 0xff4d6d],
-    [-62, 185, 0x38e8ff],
-    [62, 185, 0x38e8ff],
-    [-62, -185, 0xff4d6d],
-    [62, -185, 0xff4d6d],
+    [-168 * sc, 210 * sc, 0x38e8ff],
+    [168 * sc, 210 * sc, 0x38e8ff],
+    [-172 * sc, 105 * sc, 0x38e8ff],
+    [172 * sc, 105 * sc, 0x38e8ff],
+    [-172 * sc, 0, map.theme.contourHex],
+    [172 * sc, 0, map.theme.contourHex],
+    [-172 * sc, -105 * sc, 0xff4d6d],
+    [172 * sc, -105 * sc, 0xff4d6d],
+    [-168 * sc, -210 * sc, 0xff4d6d],
+    [168 * sc, -210 * sc, 0xff4d6d],
+    [-62 * sc, 175 * sc, 0x38e8ff],
+    [62 * sc, 175 * sc, 0x38e8ff],
+    [-62 * sc, -175 * sc, 0xff4d6d],
+    [62 * sc, -175 * sc, 0xff4d6d],
   ];
 
   const pylonPostGeo = new THREE.CylinderGeometry(0.45, 0.9, 15, 6);
@@ -81,23 +83,24 @@ export function buildKatabaticWorldProps(
     grp.add(ring);
     holoRings.push(ring);
 
-    scene.add(grp);
+    root.add(grp);
   }
 
-  // 3. Instanced Snow-Dusted Alpine Pine Trees (220 trees along ridges & flanks -> insane speed parallax!)
-  buildInstancedPines(scene, map);
+  // 3. Instanced Biome Foliage / Desert Hoodoos / Volcanic Spires
+  buildInstancedPines(root, map);
 
-  // 4. Instanced Faceted Glacier Boulders & Ice Crystal Clusters (150 props)
-  buildInstancedRocks(scene, map);
+  // 4. Instanced Faceted Boulders
+  buildInstancedRocks(root, map);
 
-  // 5. Distant 360° Ring of Jagged Snow-Capped Alpine Mountain Peaks framing the horizon
-  buildDistantMountainRing(scene, map.halfExtent);
+  // 5. Distant 360° Ring of Jagged Mountain Massifs tinted to map biome
+  buildDistantMountainRing(root, map);
 
-  return { radarDishes, holoRings };
+  scene.add(root);
+  return { root, radarDishes, holoRings };
 }
 
 function buildSculptedStructure(
-  scene: THREE.Scene,
+  parent: THREE.Object3D,
   s: StaticBox,
   alloyDark: THREE.Material,
   alloyMid: THREE.Material,
@@ -214,6 +217,31 @@ function buildSculptedStructure(
     emblem.position.y = h * 0.5 + 3.4;
     grp.add(emblem);
     holoRings.push(emblem);
+  } else if (s.id.startsWith('ship-deck-')) {
+    // Sleek Hovering Sky-Cruiser Flight Deck (100% flush walkable top surface + underside thruster pods!)
+    const hull = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), alloyDark);
+    grp.add(hull);
+    const edgeGlow = new THREE.Mesh(new THREE.BoxGeometry(w + 0.6, 0.9, d + 0.6), glowMat);
+    edgeGlow.position.y = h * 0.5 - 0.5;
+    grp.add(edgeGlow);
+    // Crisp dark runway inlay & glowing center launch strip flush with top deck
+    const runway = new THREE.Mesh(new THREE.BoxGeometry(w * 0.34, 0.12, d * 0.96), alloyMid);
+    runway.position.y = h * 0.5 + 0.02;
+    grp.add(runway);
+    const centerStrip = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.14, d * 0.94), glowMat);
+    centerStrip.position.y = h * 0.5 + 0.04;
+    grp.add(centerStrip);
+    // Underside glowing grav-thruster rings
+    for (const tx of [-w * 0.32, w * 0.32]) {
+      for (const tz of [-d * 0.28, d * 0.28]) {
+        const pod = new THREE.Mesh(new THREE.CylinderGeometry(3.8, 2.6, 2.8, 8), alloyMid);
+        pod.position.set(tx, -h * 0.5 - 1.2, tz);
+        grp.add(pod);
+        const thruster = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 2.4, 0.5, 8), glowMat);
+        thruster.position.set(tx, -h * 0.5 - 2.6, tz);
+        grp.add(thruster);
+      }
+    }
   } else {
     // Rear Base Command Bunker with sloped roof, illuminated hangar portal & energy stripe
     const main = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), alloyDark);
@@ -229,24 +257,24 @@ function buildSculptedStructure(
     grp.add(portal);
   }
 
-  scene.add(grp);
+  parent.add(grp);
 }
 
-function buildInstancedPines(scene: THREE.Scene, map: MapDefinition): void {
+function buildInstancedPines(parent: THREE.Object3D, map: MapDefinition): void {
   const rng = new DetRng(4242);
   const positions: Array<{ x: number; y: number; z: number; scale: number; rot: number }> = [];
+  const lim = map.halfExtent * 0.78;
 
-  for (let i = 0; i < 650 && positions.length < 220; i++) {
-    const x = rng.range(-440, 440);
-    const z = rng.range(-440, 440);
-    // Keep main bases, center chute, and flanking speed bowls clear for clean skiing!
-    if (Math.abs(x) < 58 && Math.abs(z) > 250) continue;
-    if (Math.abs(x) < 34 && Math.abs(z) < 220) continue;
-    if (Math.abs(Math.abs(x) - 170) < 36 && Math.abs(z) < 260) continue;
+  for (let i = 0; i < 650 && positions.length < 200; i++) {
+    const x = rng.range(-lim, lim);
+    const z = rng.range(-lim, lim);
+    if (Math.abs(x) < 58 && Math.abs(z) > lim * 0.55) continue;
+    if (Math.abs(x) < 36 && Math.abs(z) < lim * 0.5) continue;
+    if (Math.abs(Math.abs(x) - 165) < 36 && Math.abs(z) < lim * 0.6) continue;
     const n = map.normalAt(x, z);
-    if (n.y < 0.84) continue; // Don't put pines on vertical cliff faces
+    if (n.y < 0.84) continue;
     const y = map.heightAt(x, z);
-    if (y < 10 || y > 78) continue;
+    if (y < 10 || y > 82) continue;
 
     positions.push({
       x,
@@ -257,16 +285,43 @@ function buildInstancedPines(scene: THREE.Scene, map: MapDefinition): void {
     });
   }
 
-  const trunkMat = createFacetAlloyMaterial({ color: 0x4b352a, metallic: 0, specStrength: 0.08 });
+  const propType = map.theme.propType;
+  const trunkHex = propType === 'mesa' ? 0x7d3a22 : propType === 'spire' ? 0x261c33 : 0x4b352a;
+  const bodyHex =
+    propType === 'mesa'
+      ? 0xa84e2c
+      : propType === 'pylon'
+        ? 0x215c70
+        : propType === 'cypress'
+          ? 0x1a4f38
+          : propType === 'spire'
+            ? 0x382845
+            : 0x1c5947;
+  const capHex =
+    propType === 'mesa'
+      ? 0xe39b66
+      : propType === 'pylon'
+        ? 0x48f5df
+        : propType === 'cypress'
+          ? 0x4ea363
+          : propType === 'spire'
+            ? 0xff5a26
+            : 0xdff2ff;
+
+  const trunkMat = createFacetAlloyMaterial({
+    color: trunkHex,
+    metallic: 0.08,
+    specStrength: 0.14,
+  });
   const foliageMat = createFacetAlloyMaterial({
-    color: 0x1c5947,
-    metallic: 0.05,
-    specStrength: 0.18,
+    color: bodyHex,
+    metallic: 0.12,
+    specStrength: 0.24,
   });
   const snowCapMat = createFacetAlloyMaterial({
-    color: 0xdff2ff,
-    metallic: 0.05,
-    specStrength: 0.35,
+    color: capHex,
+    metallic: 0.12,
+    specStrength: 0.38,
   });
 
   const trunkGeo = new THREE.CylinderGeometry(0.45, 0.72, 3.8, 5);
@@ -302,10 +357,10 @@ function buildInstancedPines(scene: THREE.Scene, map: MapDefinition): void {
     dummy.updateMatrix();
     mCap.setMatrixAt(i, dummy.matrix);
   }
-  scene.add(mTrunk, mTier1, mTier2, mCap);
+  parent.add(mTrunk, mTier1, mTier2, mCap);
 }
 
-function buildInstancedRocks(scene: THREE.Scene, map: MapDefinition): void {
+function buildInstancedRocks(parent: THREE.Object3D, map: MapDefinition): void {
   const rng = new DetRng(9090);
   const rocks: Array<{
     x: number;
@@ -317,12 +372,13 @@ function buildInstancedRocks(scene: THREE.Scene, map: MapDefinition): void {
     rx: number;
     ry: number;
   }> = [];
+  const lim = map.halfExtent * 0.82;
 
-  for (let i = 0; i < 400 && rocks.length < 150; i++) {
-    const x = rng.range(-460, 460);
-    const z = rng.range(-460, 460);
-    if (Math.abs(x) < 42 && Math.abs(z) < 360) continue;
-    if (Math.abs(Math.abs(x) - 170) < 42 && Math.abs(z) < 270) continue;
+  for (let i = 0; i < 400 && rocks.length < 140; i++) {
+    const x = rng.range(-lim, lim);
+    const z = rng.range(-lim, lim);
+    if (Math.abs(x) < 42 && Math.abs(z) < lim * 0.82) continue;
+    if (Math.abs(Math.abs(x) - 170) < 42 && Math.abs(z) < lim * 0.62) continue;
     const y = map.heightAt(x, z);
     rocks.push({
       x,
@@ -337,7 +393,11 @@ function buildInstancedRocks(scene: THREE.Scene, map: MapDefinition): void {
   }
 
   const rockGeo = new THREE.DodecahedronGeometry(1.0, 0);
-  const rockMat = createFacetAlloyMaterial({ color: 0x3b4d66, metallic: 0.12, specStrength: 0.25 });
+  const rockMat = createFacetAlloyMaterial({
+    color: map.theme.rockLightHex,
+    metallic: 0.12,
+    specStrength: 0.25,
+  });
   const mesh = new THREE.InstancedMesh(rockGeo, rockMat, rocks.length);
   const dummy = new THREE.Object3D();
   for (let i = 0; i < rocks.length; i++) {
@@ -348,16 +408,16 @@ function buildInstancedRocks(scene: THREE.Scene, map: MapDefinition): void {
     dummy.updateMatrix();
     mesh.setMatrixAt(i, dummy.matrix);
   }
-  scene.add(mesh);
+  parent.add(mesh);
 }
 
-function buildDistantMountainRing(scene: THREE.Scene, halfExtent: number): void {
+function buildDistantMountainRing(parent: THREE.Object3D, map: MapDefinition): void {
+  const halfExtent = map.halfExtent;
   const rng = new DetRng(1776);
   const clusters = 42;
   const subPeaksPerCluster = 3;
   const total = clusters * subPeaksPerCluster;
 
-  // Multi-faceted asymmetric jagged alpine rock geometry (not uniform cones!)
   const peakGeo = new THREE.ConeGeometry(1, 1, 7);
   const pos = peakGeo.attributes.position as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
@@ -374,14 +434,14 @@ function buildDistantMountainRing(scene: THREE.Scene, halfExtent: number): void 
   peakGeo.computeVertexNormals();
 
   const peakMat = createFacetAlloyMaterial({
-    color: 0x2d486b,
+    color: map.theme.mountainBaseHex,
     metallic: 0.04,
     specStrength: 0.18,
     rimStrength: 0.36,
     fogScale: 0.58,
   });
   const capMat = createFacetAlloyMaterial({
-    color: 0xd9eeff,
+    color: map.theme.mountainCapHex,
     metallic: 0.04,
     specStrength: 0.28,
     fogScale: 0.58,
@@ -425,5 +485,5 @@ function buildDistantMountainRing(scene: THREE.Scene, halfExtent: number): void 
       idx++;
     }
   }
-  scene.add(peaks, caps);
+  parent.add(peaks, caps);
 }

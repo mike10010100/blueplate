@@ -19,6 +19,7 @@ export interface CombatContext {
   drones: TargetDrone[];
   events: SimEvent[];
   timeSec: number;
+  freeForAll?: boolean;
   inheritanceOverride?: number;
   nextProjectileId: () => number;
   onPlayerKilled: (
@@ -261,7 +262,7 @@ function detonateProjectile(
     const altitude = directVictim.pos.y - groundY;
     const isMidair = !directVictim.grounded && altitude >= 2.2;
     const isSelf = directVictim.id === proj.ownerId;
-    const isFriendly = !isSelf && directVictim.team === proj.ownerTeam;
+    const isFriendly = !ctx.freeForAll && !isSelf && directVictim.team === proj.ownerTeam;
 
     if (!isFriendly) {
       const dmg = isSelf ? proj.directDamage * proj.selfDamageScale : proj.directDamage;
@@ -329,7 +330,7 @@ function detonateProjectile(
 
       const falloff = clamp(1 - (d / proj.splashRadius) * 0.82, 0.15, 1.0);
       const isSelf = p.id === proj.ownerId;
-      const isFriendly = !isSelf && p.team === proj.ownerTeam;
+      const isFriendly = !ctx.freeForAll && !isSelf && p.team === proj.ownerTeam;
 
       // Apply radial knockback / self disc-jump impulse
       const pushDir = normalize3(
@@ -418,7 +419,7 @@ export function stepProjectiles(dt: number, ctx: CombatContext): void {
       const p = ctx.players[j];
       if (!p.alive) continue;
       if (p.id === proj.ownerId && proj.age < 0.08) continue;
-      if (p.id !== proj.ownerId && p.team === proj.ownerTeam) continue;
+      if (!ctx.freeForAll && p.id !== proj.ownerId && p.team === proj.ownerTeam) continue;
 
       const armor = ARMOR_CLASSES[p.armorClass];
       const center: Vec3 = { x: p.pos.x, y: p.pos.y + armor.height * 0.5, z: p.pos.z };
@@ -603,6 +604,89 @@ export function stepFlags(
       }
     }
   }
+}
+
+export function stepRabbitFlag(
+  dt: number,
+  rabbitFlag: FlagState,
+  players: PlayerState[],
+  map: MapDefinition,
+  timeSec: number,
+  events: SimEvent[],
+): number | null {
+  if (rabbitFlag.pickupLockTimer > 0) {
+    rabbitFlag.pickupLockTimer = Math.max(0, rabbitFlag.pickupLockTimer - dt);
+    if (rabbitFlag.pickupLockTimer <= 0) rabbitFlag.pickupLockPlayerId = null;
+  }
+
+  if (rabbitFlag.carrierId !== null) {
+    const carrier = players.find((p) => p.id === rabbitFlag.carrierId && p.alive);
+    if (!carrier) {
+      rabbitFlag.carrierId = null;
+      rabbitFlag.atHome = false;
+      rabbitFlag.returnTimer = 18.0;
+    } else {
+      const armor = ARMOR_CLASSES[carrier.armorClass];
+      rabbitFlag.pos = {
+        x: carrier.pos.x,
+        y: carrier.pos.y + armor.height + 0.5,
+        z: carrier.pos.z,
+      };
+      rabbitFlag.vel = { ...carrier.vel };
+      // Holding the Golden Rabbit Flag earns +10 pts/sec!
+      carrier.score += 10 * dt;
+      return carrier.id;
+    }
+  }
+
+  if (!rabbitFlag.atHome) {
+    rabbitFlag.vel.y -= GRAVITY * dt;
+    rabbitFlag.pos.x += rabbitFlag.vel.x * dt;
+    rabbitFlag.pos.y += rabbitFlag.vel.y * dt;
+    rabbitFlag.pos.z += rabbitFlag.vel.z * dt;
+    const th = map.heightAt(rabbitFlag.pos.x, rabbitFlag.pos.z) + 0.8;
+    if (rabbitFlag.pos.y <= th) {
+      rabbitFlag.pos.y = th;
+      rabbitFlag.vel.x *= 0.85;
+      rabbitFlag.vel.z *= 0.85;
+      rabbitFlag.vel.y = Math.abs(rabbitFlag.vel.y) > 3 ? -rabbitFlag.vel.y * 0.4 : 0;
+    }
+    rabbitFlag.returnTimer -= dt;
+    if (rabbitFlag.returnTimer <= 0) {
+      rabbitFlag.atHome = true;
+      rabbitFlag.pos = { ...rabbitFlag.homePos };
+      rabbitFlag.vel = { x: 0, y: 0, z: 0 };
+      events.push({
+        type: 'flag_return',
+        timeSec,
+        team: 1,
+        pos: { ...rabbitFlag.homePos },
+      });
+    }
+  }
+
+  for (let i = 0; i < players.length; i++) {
+    const p = players[i];
+    if (!p.alive) continue;
+    if (rabbitFlag.pickupLockTimer > 0 && rabbitFlag.pickupLockPlayerId === p.id) continue;
+    if (dist3(p.pos, rabbitFlag.pos) > 4.6) continue;
+
+    rabbitFlag.carrierId = p.id;
+    rabbitFlag.atHome = false;
+    p.carryingFlagTeam = 1;
+    p.score += 10;
+    events.push({
+      type: 'flag_grab',
+      timeSec,
+      actorId: p.id,
+      team: 1,
+      label: p.isHuman ? 'YOU ARE THE RABBIT!' : `${p.handle} IS THE RABBIT!`,
+      pos: { ...rabbitFlag.pos },
+    });
+    return p.id;
+  }
+
+  return null;
 }
 
 export function stepDrones(dt: number, timeSec: number, drones: TargetDrone[]): void {

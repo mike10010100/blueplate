@@ -1,0 +1,119 @@
+{
+  "lexicon": 1,
+  "id": "com.mike10010100.blueplate.route",
+  "description": "A verifiable BLUEPLATE solo Flag-Route Time Trial run published to a player's ATProto Personal Data Server (PDS). Contains a compact 20 Hz visual ghost (BP1:) and a deterministic 120 Hz input proof (BP2:) that any client can re-simulate locally in a Web Worker to earn a SIM ✓ verification badge.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Completed solo flag-route time trial run.",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": [
+          "mapId",
+          "armorClass",
+          "pack",
+          "weapons",
+          "timeMs",
+          "grabSplitMs",
+          "topSpeedKmh",
+          "medal",
+          "seed",
+          "simVersion",
+          "stateHash",
+          "ghost",
+          "inputProof",
+          "createdAt"
+        ],
+        "properties": {
+          "mapId": {
+            "type": "string",
+            "maxLength": 64,
+            "knownValues": [
+              "katabatic-spire",
+              "sunburst-canyon",
+              "crossfire-platforms",
+              "raindance-basin",
+              "crucible-bowl"
+            ]
+          },
+          "armorClass": {
+            "type": "string",
+            "knownValues": ["light", "medium", "heavy"],
+            "maxLength": 16
+          },
+          "pack": {
+            "type": "string",
+            "knownValues": ["downjet", "energy", "thrust", "shield"],
+            "maxLength": 16
+          },
+          "weapons": {
+            "type": "array",
+            "minLength": 2,
+            "maxLength": 2,
+            "items": {
+              "type": "string",
+              "maxLength": 32
+            }
+          },
+          "timeMs": {
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 600000
+          },
+          "grabSplitMs": {
+            "type": "integer",
+            "minimum": 500,
+            "maximum": 600000
+          },
+          "topSpeedKmh": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2000
+          },
+          "medal": {
+            "type": "string",
+            "knownValues": ["gold", "silver", "bronze", "clear"],
+            "maxLength": 16
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "simVersion": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "stateHash": {
+            "type": "string",
+            "maxLength": 32
+          },
+          "ghost": {
+            "type": "string",
+            "description": "Compact 20 Hz visual ghost trajectory prefixed with BP1:",
+            "maxLength": 32768
+          },
+          "inputProof": {
+            "type": "string",
+            "description": "Deterministic 120 Hz quantized input proof prefixed with BP2:",
+            "maxLength": 65536
+          },
+          "dailySeed": {
+            "type": "string",
+            "description": "Optional drand daily challenge identifier (e.g. 2026-12-27:r123456)",
+            "maxLength": 96
+          },
+          "refereeStamp": {
+            "type": "string",
+            "description": "Optional stateless Cloudflare Ed25519 real-time pacing stamp prefixed with BPS1:",
+            "maxLength": 1024
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime"
+          }
+        }
+      }
+    }
+  }
+}
