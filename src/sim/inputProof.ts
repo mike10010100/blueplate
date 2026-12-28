@@ -109,9 +109,9 @@ async function deflateRawBytes(
   const writer = cs.writable.getWriter();
   const copy = new Uint8Array(input.byteLength);
   copy.set(input);
-  await writer.write(copy);
-  await writer.close();
-  const ab = await new Response(cs.readable).arrayBuffer();
+  const readPromise = new Response(cs.readable).arrayBuffer();
+  const writePromise = writer.write(copy).then(() => writer.close());
+  const [ab] = await Promise.all([readPromise, writePromise]);
   return { bytes: new Uint8Array(ab), compressed: true };
 }
 

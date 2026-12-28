@@ -1,6 +1,6 @@
 {
   "name": "blueplate",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "BLUEPLATE — Browser-based 3D FPS-Z skiing & jetpack shooter (Tribes: Ascend / Tribes 2 / Legions: Overdrive spiritual successor) backed by ATProto and SkyMatch.",
@@ -15,6 +15,7 @@
     "test": "vitest run tests",
     "verify:sim": "tsx scripts/verify-sim.ts",
     "verify:browser": "tsx scripts/verify-browser.ts",
+    "verify:p2p": "tsx scripts/verify-p2p.ts",
     "check": "npm run typecheck && npm run lint && npm run test && npm run verify:sim && npm run build"
   },
   "dependencies": {

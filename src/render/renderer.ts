@@ -702,7 +702,7 @@ export class BlueplateRenderer {
     this.renderer.autoClear = prevAutoClear;
   }
 
-  render(world: GameWorld, dt: number): void {
+  render(world: GameWorld, dt: number, smoothOffset?: { x: number; y: number; z: number }): void {
     if (this.contextLost) return;
     this.elapsedSec += dt;
     this.skyMat.uniforms.uTime.value = this.elapsedSec;
@@ -729,10 +729,10 @@ export class BlueplateRenderer {
       this.camera.updateProjectionMatrix();
     }
 
-    // 2. Camera positioning + subtle ski-carving roll bank
-    const eyeX = human.pos.x;
-    const eyeY = human.pos.y + armor.eyeHeight;
-    const eyeZ = human.pos.z;
+    // 2. Camera positioning + subtle ski-carving roll bank + optional reconciliation smooth offset
+    const eyeX = human.pos.x + (smoothOffset?.x ?? 0);
+    const eyeY = human.pos.y + armor.eyeHeight + (smoothOffset?.y ?? 0);
+    const eyeZ = human.pos.z + (smoothOffset?.z ?? 0);
 
     if (this.thirdPerson || !human.alive) {
       const look = forwardFromYawPitch(human.yaw, human.pitch);
@@ -813,7 +813,7 @@ export class BlueplateRenderer {
         this.playerRigs.set(p.id, rig);
       }
 
-      const showMesh = p.alive && (!p.isHuman || this.thirdPerson);
+      const showMesh = p.alive && (p.id !== human.id || this.thirdPerson);
       rig.group.visible = showMesh;
       if (showMesh) {
         rig.group.position.set(p.pos.x, p.pos.y, p.pos.z);
@@ -904,7 +904,7 @@ export class BlueplateRenderer {
         world.rabbitHolderId !== null
           ? world.players.find((pl) => pl.id === world.rabbitHolderId && pl.alive)
           : undefined;
-      if (holder && (!holder.isHuman || this.thirdPerson)) {
+      if (holder && (holder.id !== human.id || this.thirdPerson)) {
         this.rabbitAuraMesh.visible = true;
         this.rabbitAuraMesh.position.set(holder.pos.x, holder.pos.y + 3.2, holder.pos.z);
         this.rabbitAuraMesh.rotation.z = world.timeSec * 2.4;
@@ -1042,7 +1042,7 @@ export class BlueplateRenderer {
     // 1. Players (Enemies = bold red diamonds + offscreen arrows for close threats/carriers; Allies = subtle cyan)
     for (let i = 0; i < world.players.length; i++) {
       const p = world.players[i];
-      if (!p.alive || p.isHuman) continue;
+      if (!p.alive || p.id === human.id) continue;
       const isEnemy = world.config.mode === 'rabbit' ? true : p.team !== human.team;
       const isRabbit = world.config.mode === 'rabbit' && p.carryingFlagTeam !== null;
       const proj = projectPoint(p.pos.x, p.pos.y + 3.0, p.pos.z);
@@ -1127,15 +1127,22 @@ export class BlueplateRenderer {
       }
     }
 
-    // 3. CTF / Time Trial / Golden Rabbit Flag Waypoints
+    // 3. CTF / Time Trial / Golden Rabbit Flag Waypoints (team-aware for both DS & BE human peers!)
     if (world.config.mode === 'ctf') {
       for (let t = 0; t < 2; t++) {
         const f = world.flags[t as TeamId];
+        const isFriendlyFlag = t === human.team;
         const proj = projectPoint(f.pos.x, f.pos.y + 7.5, f.pos.z);
         out.push({
           id: `flag-${t}`,
-          kind: t === 0 ? 'flag-ds' : 'flag-be',
-          label: t === 0 ? (f.atHome ? 'DEFEND' : 'OUR FLAG') : f.atHome ? 'ENEMY FLAG' : 'BE FLAG',
+          kind: isFriendlyFlag ? 'flag-ds' : 'flag-be',
+          label: isFriendlyFlag
+            ? f.atHome
+              ? 'DEFEND'
+              : 'OUR FLAG'
+            : f.atHome
+              ? 'ENEMY FLAG'
+              : 'CARRIER FLAG',
           distM: Math.round(proj.distM),
           hp: 1,
           maxHp: 1,

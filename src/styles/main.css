@@ -987,6 +987,12 @@ body {
   gap: 5px;
 }
 
+@media (max-width: 1120px) {
+  .hud-pills-bar {
+    top: 64px;
+  }
+}
+
 .hud-pill {
   display: inline-flex;
   align-items: center;
@@ -1685,4 +1691,88 @@ body.gamepad-nav-active :focus {
   color: var(--crimson);
   font-weight: 800;
   font-size: 10px;
+}
+
+/* ==================== PHASE 4: SKYMATCH MULTIPLAYER & NET STATUS ==================== */
+
+.net-status-pill {
+  position: fixed;
+  top: 144px;
+  right: 16px;
+  display: none;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(6, 16, 30, 0.84);
+  border: 1px solid rgba(56, 232, 255, 0.52);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #dffbff;
+  z-index: 12;
+}
+
+.net-status-pill.show {
+  display: inline-flex;
+}
+
+.net-status-pill.guest {
+  border-color: rgba(68, 242, 142, 0.58);
+  color: #dcffec;
+}
+
+.net-status-pill.warn {
+  border-color: rgba(255, 59, 92, 0.85);
+  background: rgba(42, 8, 16, 0.9);
+  color: #ffc2ce;
+}
+
+.mp-banner {
+  background: linear-gradient(135deg, rgba(56, 232, 255, 0.14), rgba(68, 242, 142, 0.1));
+  border: 1px solid rgba(56, 232, 255, 0.45);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.mp-banner.warn {
+  border-color: rgba(255, 59, 92, 0.72);
+  background: rgba(48, 10, 18, 0.55);
+}
+
+.mp-code-box {
+  width: 100%;
+  min-height: 56px;
+  resize: vertical;
+  background: rgba(3, 10, 20, 0.88);
+  color: var(--cyan);
+  border: 1px solid rgba(56, 232, 255, 0.3);
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  margin-bottom: 8px;
+}
+
+.mp-peer-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.mp-peer-chip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
 }

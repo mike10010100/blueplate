@@ -142,7 +142,15 @@ async function main(): Promise<void> {
       await setVirtualDualSense(page, [0, 0, 0, 0], []);
       await page.waitForTimeout(150);
 
-      // Press R1 (button 5) to cycle from PLAY & LOADOUT -> CONTROLLER tab via controller only!
+      // Press R1 (button 5) to cycle PLAY & LOADOUT -> MULTIPLAYER tab!
+      await tapVirtualButton(page, 5);
+      await page.waitForSelector('[data-focus-id="btn-mp-quickplay"]', { timeout: 5000 });
+      await page.waitForSelector('[data-focus-id="btn-skymatch-scan"]', { timeout: 5000 });
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-multiplayer.png') });
+      }
+
+      // Press R1 -> CONTROLLER tab via controller only!
       await tapVirtualButton(page, 5);
       await page.waitForSelector('button[data-demo-cue="spinfusor"]', { timeout: 5000 });
       await page.waitForSelector('.gp-diagram-svg', { timeout: 5000 });
@@ -165,7 +173,7 @@ async function main(): Promise<void> {
 
       // Press R1 -> ATPROTO tab, then R1 -> back to PLAY & LOADOUT tab!
       await tapVirtualButton(page, 5);
-      await page.waitForSelector('[data-focus-id="btn-skymatch-scan"]', { timeout: 5000 });
+      await page.waitForSelector('[data-focus-id="btn-lb-refresh"]', { timeout: 5000 });
       await tapVirtualButton(page, 5);
       await page.waitForSelector('[data-focus-id="class-light"]', { timeout: 5000 });
 

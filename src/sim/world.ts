@@ -29,6 +29,7 @@ import type {
   TeamId,
   WeaponId,
 } from './types';
+import { neutralInput } from './types';
 
 export interface WorldConfig {
   mode: GameModeId;
@@ -75,6 +76,7 @@ export class GameWorld {
 
   private nextProjId = 1;
   private nextPlayerId = 1;
+  localHumanId = 1;
 
   constructor(config: Partial<WorldConfig> = {}, map: MapDefinition = KATABATIC_SPIRE) {
     this.map = map;
@@ -301,15 +303,34 @@ export class GameWorld {
   }
 
   getHuman(): PlayerState {
-    return this.players[0];
+    return this.players.find((p) => p.id === this.localHumanId) ?? this.players[0];
   }
 
-  setHumanLoadout(armorClass: ArmorClassId, pack: PackId, weapons?: [WeaponId, WeaponId]): void {
-    const p = this.getHuman();
+  getPlayerById(id: number): PlayerState | undefined {
+    return this.players.find((p) => p.id === id);
+  }
+
+  setPlayerLoadout(
+    playerId: number,
+    armorClass: ArmorClassId,
+    pack: PackId,
+    weapons?: [WeaponId, WeaponId],
+  ): void {
+    const p = this.getPlayerById(playerId);
+    if (!p) return;
     const spec = ARMOR_CLASSES[armorClass];
     p.armorClass = armorClass;
     p.pack = spec.allowedPacks.includes(pack) ? pack : spec.defaultPack;
-    p.weapons = weapons ? [...weapons] : [...spec.defaultWeapons];
+    if (this.config.mode === 'arena') {
+      p.weapons =
+        armorClass === 'heavy'
+          ? ['heavy_spinfusor', 'heavy_spinfusor']
+          : armorClass === 'medium'
+            ? ['spinfusor', 'bolt_launcher']
+            : ['light_spinfusor', 'bolt_launcher'];
+    } else {
+      p.weapons = weapons ? [...weapons] : [...spec.defaultWeapons];
+    }
     p.grenadeType = spec.defaultGrenade;
     p.grenadeAmmo = GRENADES[spec.defaultGrenade].maxAmmo;
     p.maxHp = spec.maxHp;
@@ -318,6 +339,83 @@ export class GameWorld {
     p.energy = p.maxEnergy;
     p.shieldActive = false;
     p.activeSlot = 0;
+  }
+
+  setHumanLoadout(armorClass: ArmorClassId, pack: PackId, weapons?: [WeaponId, WeaponId]): void {
+    this.setPlayerLoadout(this.getHuman().id, armorClass, pack, weapons);
+  }
+
+  /**
+   * Seamless Phase 4 Bot Hot-Swap:
+   * When a human peer Joins-in-Progress, balances team human counts and swaps an existing skiing bot
+   * directly into the human peer's slot (or adds a new slot in sandbox/empty rooms).
+   */
+  joinRemoteHuman(opts: {
+    handle: string;
+    armorClass?: ArmorClassId;
+    pack?: PackId;
+    weapons?: [WeaponId, WeaponId];
+    preferredTeam?: TeamId;
+  }): PlayerState {
+    let targetTeam: TeamId;
+    if (this.config.mode === 'rabbit') {
+      targetTeam = 1;
+    } else if (opts.preferredTeam !== undefined) {
+      targetTeam = opts.preferredTeam;
+    } else {
+      const dsHumans = this.players.filter((p) => p.team === 0 && p.isHuman).length;
+      const beHumans = this.players.filter((p) => p.team === 1 && p.isHuman).length;
+      targetTeam = beHumans <= dsHumans ? 1 : 0;
+    }
+
+    const cls = opts.armorClass ?? 'light';
+    const existingBot = this.players.find((p) => p.isBot && p.team === targetTeam);
+    if (existingBot) {
+      existingBot.handle = opts.handle;
+      existingBot.isHuman = true;
+      existingBot.isBot = false;
+      this.setPlayerLoadout(
+        existingBot.id,
+        cls,
+        opts.pack ?? ARMOR_CLASSES[cls].defaultPack,
+        opts.weapons,
+      );
+      this.respawnPlayer(existingBot);
+      return existingBot;
+    }
+
+    const created = this.createPlayer({
+      handle: opts.handle,
+      team: targetTeam,
+      isHuman: true,
+      armorClass: cls,
+      pack: opts.pack,
+      weapons: opts.weapons,
+      botRole: 'duelist',
+      spawnIdx: this.players.length,
+    });
+    this.players.push(created);
+    return created;
+  }
+
+  /**
+   * Seamless Phase 4 Bot Backfill:
+   * When a remote human disconnects, converts their slot back into a skiing AI bot so match teams stay balanced.
+   */
+  leaveRemoteHuman(playerId: number): PlayerState | null {
+    const p = this.getPlayerById(playerId);
+    if (!p || p.id === this.localHumanId) return null;
+    if (this.config.mode === 'sandbox' || this.config.mode === 'timetrial') {
+      this.players = this.players.filter((pl) => pl.id !== playerId);
+      return null;
+    }
+    const pool = BOT_NAMES[p.team];
+    p.handle = `[BOT] ${pool[playerId % pool.length]}`;
+    p.isHuman = false;
+    p.isBot = true;
+    p.carryingFlagTeam = null;
+    this.respawnPlayer(p);
+    return p;
   }
 
   respawnPlayer(p: PlayerState): void {
@@ -347,7 +445,11 @@ export class GameWorld {
     p.botRouteIdx = Math.floor(this.rng.next() * this.map.capRoutes[p.team].length);
   }
 
-  step(humanInput: PlayerInput, dt = SIM_DT): SimEvent[] {
+  step(
+    humanInput: PlayerInput,
+    dt = SIM_DT,
+    remoteHumanInputs?: ReadonlyMap<number, PlayerInput>,
+  ): SimEvent[] {
     this.tick++;
     this.timeSec += dt;
     const frameEvents: SimEvent[] = [];
@@ -420,18 +522,21 @@ export class GameWorld {
         }
       }
 
-      const input = p.isHuman
-        ? humanInput
-        : computeBotInput(
-            p,
-            this.players,
-            this.flags,
-            this.map,
-            this.config.mode,
-            this.config.botDifficulty,
-            this.rng,
-            dt,
-          );
+      const input =
+        p.id === this.localHumanId
+          ? humanInput
+          : p.isHuman
+            ? (remoteHumanInputs?.get(p.id) ?? neutralInput(p.yaw, p.pitch))
+            : computeBotInput(
+                p,
+                this.players,
+                this.flags,
+                this.map,
+                this.config.mode,
+                this.config.botDifficulty,
+                this.rng,
+                dt,
+              );
 
       // Weapon slot switch
       p.activeSlot = input.weaponSlot;
@@ -482,7 +587,9 @@ export class GameWorld {
       let leader = this.getHuman();
       for (const pl of this.players) {
         if (pl.score > leader.score) leader = pl;
-        if (pl.isBot && pl.score > topBotScore) topBotScore = Math.floor(pl.score);
+        if (pl.id !== this.localHumanId && pl.score > topBotScore) {
+          topBotScore = Math.floor(pl.score);
+        }
       }
       this.teamScores = [humanScore, topBotScore];
       if (leader.score >= this.scoreLimit && !this.rabbitWinnerHandle) {

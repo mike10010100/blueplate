@@ -1,4 +1,4 @@
-import type { DiscoveredLobby } from '@mike10010100/skymatch';
+import type { DiscoveredLobby, LobbyVisibility } from '@mike10010100/skymatch';
 import { ARMOR_CLASSES, GRENADES, PACK_LABELS, WEAPONS } from '../content/loadouts';
 import { ALL_MAPS, getMapById } from '../content/maps';
 import {
@@ -18,6 +18,7 @@ import {
   resolvePromptFamily,
 } from '../input/bindings';
 import type { DualSenseDemoCue, DualSenseStatus } from '../input/dualsenseHaptics';
+import type { NetStatusView } from '../net/netSession';
 import type { TacticalScreenMarker } from '../render/renderer';
 import { len3, MS_TO_KMH } from '../sim/detMath';
 import { formatTimeMs, type TimeTrialPhase } from '../sim/timeTrial';
@@ -70,7 +71,18 @@ export interface HudCallbacks {
   onApplyAndPlay: (sel: MenuSelection, restartMatch: boolean) => void;
   onAtprotoSignIn: (handle: string) => Promise<void>;
   onAtprotoSignOut: () => Promise<void>;
-  onRefreshSkyMatch: () => Promise<DiscoveredLobby[]>;
+  onRefreshSkyMatch: (opts: {
+    onlyFollowed: boolean;
+    region: string;
+  }) => Promise<DiscoveredLobby[]>;
+  onHostAtprotoRoom: (opts: { visibility: LobbyVisibility; region: string }) => Promise<void>;
+  onQuickPlay: (opts: { region: string }) => Promise<string>;
+  onJoinAtprotoRoom: (lobbyUri: string) => Promise<void>;
+  onCreateManualOffer: () => Promise<string>;
+  onAcceptManualAnswer: (code: string) => Promise<void>;
+  onJoinManualOffer: (code: string) => Promise<string>;
+  onPostMatchToBluesky: () => Promise<void>;
+  onLeaveMultiplayer: () => Promise<void>;
   onRetryTimeTrial: () => void;
   onPublishRoute: () => Promise<void>;
   onShareRouteBluesky: () => Promise<void>;
@@ -118,7 +130,7 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
-type MenuTab = 'play' | 'controller' | 'atproto';
+type MenuTab = 'play' | 'multiplayer' | 'controller' | 'atproto';
 
 export class HudController {
   private readonly hudRoot: HTMLElement;
@@ -131,6 +143,26 @@ export class HudController {
   private atprotoHandle: string | null = null;
   private discoveredLobbies: DiscoveredLobby[] = [];
   private skyMatchStatus = 'SkyMatch ATProto Server Browser ready (Tier 0 Zero-Server)';
+  private mpRegion = 'global';
+  private mpVisibility: LobbyVisibility = 'public';
+  private mpOnlyFollowed = false;
+  private mpInviteFeedback: string | null = null;
+  private netStatus: NetStatusView = {
+    role: 'idle',
+    roomId: '',
+    lobbyUri: null,
+    inviteUrl: null,
+    manualOfferCode: null,
+    manualAnswerCode: null,
+    signalingState: 'Idle',
+    iceWarning: null,
+    connectedPeerCount: 0,
+    averageRttMs: 0,
+    interpDelayMs: 40,
+    hostAnomalyFlagged: false,
+    hostAnomalyReason: null,
+    peers: [],
+  };
   private dailyRoute: DailyRouteChallenge | null = null;
   private leaderboardEntries: RouteLeaderboardEntry[] = [];
   private leaderboardStatus = 'Press Refresh to scan SIM-verified ATProto runs + local PB';
@@ -208,6 +240,7 @@ export class HudController {
   private elTtDelta!: HTMLElement;
   private elTtSteps!: HTMLElement;
   private elTtFinish!: HTMLElement;
+  private elNetPill!: HTMLElement;
   private elHints!: HTMLElement;
   private elHpText!: HTMLElement;
   private elEnText!: HTMLElement;
@@ -276,6 +309,37 @@ export class HudController {
   syncSelection(sel: MenuSelection): void {
     this.selection = { ...sel, weapons: [...sel.weapons] };
     if (this.dialog.open && !this.capturingAction) this.renderDialogBody();
+  }
+
+  setNetStatus(status: NetStatusView): void {
+    this.netStatus = status;
+    this.updateNetPill();
+    if (this.dialog.open && this.activeTab === 'multiplayer' && !this.capturingAction) {
+      this.renderDialogBody();
+    }
+  }
+
+  private updateNetPill(): void {
+    if (!this.elNetPill) return;
+    const st = this.netStatus;
+    if (st.role === 'idle') {
+      this.elNetPill.className = 'net-status-pill';
+      return;
+    }
+    if (st.hostAnomalyFlagged) {
+      this.elNetPill.className = 'net-status-pill show warn';
+      this.elNetPill.textContent = '⚠ HOST PHYSICS ANOMALY';
+      return;
+    }
+    const humans = st.connectedPeerCount + 1;
+    const rttStr = st.averageRttMs > 0 ? ` · ${st.averageRttMs}ms` : '';
+    if (st.role === 'host') {
+      this.elNetPill.className = 'net-status-pill show';
+      this.elNetPill.textContent = `HOST P2P · ${humans}P${rttStr}`;
+    } else {
+      this.elNetPill.className = 'net-status-pill show guest';
+      this.elNetPill.textContent = `LIVE P2P · ${st.interpDelayMs}ms BUF${rttStr}`;
+    }
   }
 
   refreshDualSenseUi(): void {
@@ -1148,7 +1212,7 @@ export class HudController {
     const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.01);
     for (let i = 0; i < world.players.length; i++) {
       const pl = world.players[i];
-      if (!pl.alive || pl.isHuman) continue;
+      if (!pl.alive || pl.id === h.id) continue;
       const pt = toRadar(pl.pos.x, pl.pos.z);
       const isEnemy = pl.team !== h.team;
       if (isEnemy) {
@@ -1253,6 +1317,7 @@ export class HudController {
       <div class="radar-wrap" aria-hidden="true">
         <canvas id="bp-radar" width="124" height="124"></canvas>
       </div>
+      <div class="net-status-pill" id="bp-net-pill"></div>
 
       <div class="accolade-banner" id="bp-accolade">
         <div id="bp-accolade-main"></div>
@@ -1330,6 +1395,7 @@ export class HudController {
     this.elTtDelta = this.hudRoot.querySelector('#bp-tt-delta') as HTMLElement;
     this.elTtSteps = this.hudRoot.querySelector('#bp-tt-steps') as HTMLElement;
     this.elTtFinish = this.hudRoot.querySelector('#bp-tt-finish') as HTMLElement;
+    this.elNetPill = this.hudRoot.querySelector('#bp-net-pill') as HTMLElement;
     this.elHints = this.hudRoot.querySelector('#bp-hints') as HTMLElement;
     this.elHpText = this.hudRoot.querySelector('#bp-hp-text') as HTMLElement;
     this.elEnText = this.hudRoot.querySelector('#bp-en-text') as HTMLElement;
@@ -1859,6 +1925,131 @@ export class HudController {
     `;
   }
 
+  private renderMultiplayerTab(): string {
+    const st = this.netStatus;
+    const active = st.role !== 'idle';
+    const regions = ['global', 'na-east', 'na-west', 'eu-west', 'eu-central', 'ap-east', 'oce'];
+    const visOpts: LobbyVisibility[] = ['public', 'followers', 'mutuals', 'unlisted'];
+
+    return `
+      ${
+        active
+          ? `<div class="mp-banner${st.hostAnomalyFlagged ? ' warn' : ''}">
+               <div>
+                 <div style="font-family:var(--font-mono);font-size:10.5px;color:${st.hostAnomalyFlagged ? 'var(--crimson)' : 'var(--emerald)'};font-weight:800;letter-spacing:0.1em">
+                   ${st.role === 'host' ? `HOSTING CASUAL P2P ROOM · ${escapeHtml(st.roomId || 'DIRECT')}` : `CONNECTED GUEST · ${escapeHtml(st.roomId || 'LIVE P2P')}`} · ${st.connectedPeerCount + 1} HUMAN(S)${st.averageRttMs > 0 ? ` · ${st.averageRttMs}ms RTT` : ''}
+                 </div>
+                 <div style="font-family:var(--font-mono);font-size:11.5px;margin-top:3px;color:var(--text-main)">${escapeHtml(st.signalingState)}</div>
+                 ${st.iceWarning ? `<div style="font-family:var(--font-mono);font-size:10.5px;color:var(--amber);margin-top:3px">${escapeHtml(st.iceWarning)}</div>` : ''}
+                 ${st.hostAnomalyFlagged ? `<div style="font-family:var(--font-mono);font-size:10.5px;color:var(--crimson);margin-top:3px">⚠ Host Physics Watchdog: ${escapeHtml(st.hostAnomalyReason ?? 'Anomalous movement detected')}</div>` : ''}
+                 <div class="mp-peer-pills">
+                   ${st.peers
+                     .map(
+                       (p) =>
+                         `<span class="mp-peer-chip">${p.isHost ? '★ ' : ''}${escapeHtml(p.handle)}${p.rttMs > 0 ? ` (${p.rttMs}ms)` : ''}</span>`,
+                     )
+                     .join('')}
+                 </div>
+               </div>
+               <div class="btn-row">
+                 ${st.inviteUrl ? '<button type="button" class="btn" data-mp-copy-invite data-focus-id="btn-mp-copy">COPY #MATCH LINK</button>' : ''}
+                 ${st.inviteUrl && this.atprotoHandle ? '<button type="button" class="btn selected" data-mp-post-bsky data-focus-id="btn-mp-bsky">POST TO BLUESKY</button>' : ''}
+                 <button type="button" class="btn" data-mp-leave data-focus-id="btn-mp-leave">LEAVE ROOM</button>
+               </div>
+             </div>`
+          : ''
+      }
+      ${this.mpInviteFeedback ? `<p class="pack-desc" style="margin:0 0 10px;color:var(--emerald)">${escapeHtml(this.mpInviteFeedback)}</p>` : ''}
+
+      <div class="modal-grid two-col">
+        <section class="card">
+          <h2>ATProto Server Browser &amp; Quick Play</h2>
+          <div class="field-pair">
+            <label class="field">
+              Region
+              <select data-mp-region data-focus-id="select-mp-region">
+                ${regions
+                  .map(
+                    (r) =>
+                      `<option value="${r}"${this.mpRegion === r ? ' selected' : ''}>${r.toUpperCase()}</option>`,
+                  )
+                  .join('')}
+              </select>
+            </label>
+            <label class="field">
+              Host Visibility
+              <select data-mp-visibility data-focus-id="select-mp-vis">
+                ${visOpts
+                  .map(
+                    (v) =>
+                      `<option value="${v}"${this.mpVisibility === v ? ' selected' : ''}>${v.toUpperCase()}</option>`,
+                  )
+                  .join('')}
+              </select>
+            </label>
+          </div>
+          <div class="btn-row" style="margin-bottom:10px">
+            <button type="button" class="btn primary" data-mp-quickplay data-focus-id="btn-mp-quickplay">QUICK PLAY (AUTO-MERGE)</button>
+            <button type="button" class="btn" data-mp-host data-focus-id="btn-mp-host">HOST ATPROTO ROOM</button>
+          </div>
+
+          <div class="btn-row" style="margin-bottom:8px">
+            <button type="button" class="btn${!this.mpOnlyFollowed ? ' selected' : ''}" data-mp-filter="all" data-focus-id="btn-mp-all">ALL PUBLIC</button>
+            <button type="button" class="btn${this.mpOnlyFollowed ? ' selected' : ''}" data-mp-filter="following" data-focus-id="btn-mp-following">FOLLOWING LIVE</button>
+            <button type="button" class="btn" data-skymatch-scan data-focus-id="btn-skymatch-scan">SCAN ROOMS</button>
+          </div>
+          <p class="pack-desc" style="margin-top:0">${escapeHtml(this.skyMatchStatus)}</p>
+          ${
+            this.discoveredLobbies.length > 0
+              ? `<div class="lb-table">
+                  ${this.discoveredLobbies
+                    .slice(0, 6)
+                    .map(
+                      (l, idx) => `
+                    <div class="lb-row">
+                      <span><strong>@${escapeHtml(l.record.hostHandle.slice(0, 18))}</strong> · ${escapeHtml(l.record.mode.toUpperCase())} · ${escapeHtml(l.record.mapId)} (${l.record.playerCount}/${l.record.maxPlayers})</span>
+                      <button type="button" class="btn primary" style="padding:3px 9px;font-size:10px" data-mp-join-idx="${idx}" data-focus-id="mp-join-${idx}">JOIN</button>
+                    </div>`,
+                    )
+                    .join('')}
+                 </div>`
+              : ''
+          }
+        </section>
+
+        <section class="card">
+          <h2>Direct WebRTC Code (Zero Login)</h2>
+          <p class="pack-desc" style="margin:0 0 8px">Play live 60 Hz P2P without a Bluesky account by swapping a compressed <code>SKM1:</code> / <code>SKMA1:</code> invite code.</p>
+
+          <div class="btn-row" style="margin-bottom:6px">
+            <button type="button" class="btn" data-mp-gen-offer data-focus-id="btn-mp-gen-offer">HOST: GENERATE SKM1: OFFER</button>
+          </div>
+          ${
+            st.manualOfferCode
+              ? `<textarea class="mp-code-box" readonly id="bp-mp-offer-out">${escapeHtml(st.manualOfferCode)}</textarea>
+                 <div class="btn-row" style="margin-bottom:8px">
+                   <input type="text" id="bp-mp-answer-in" placeholder="Paste Guest SKMA1:... answer code" style="flex:1;min-width:140px;background:rgba(3,10,20,0.85);color:var(--text-main);border:1px solid rgba(255,255,255,0.2);border-radius:6px;padding:6px 8px;font-family:var(--font-mono);font-size:11px" />
+                   <button type="button" class="btn primary" data-mp-accept-answer data-focus-id="btn-mp-accept">ACCEPT ANSWER</button>
+                 </div>`
+              : ''
+          }
+
+          <div style="border-top:1px solid rgba(255,255,255,0.1);margin:10px 0 8px;padding-top:10px">
+            <div class="btn-row" style="margin-bottom:6px">
+              <input type="text" id="bp-mp-offer-in" placeholder="Guest: Paste Host SKM1:... offer code" style="flex:1;min-width:140px;background:rgba(3,10,20,0.85);color:var(--text-main);border:1px solid rgba(255,255,255,0.2);border-radius:6px;padding:6px 8px;font-family:var(--font-mono);font-size:11px" />
+              <button type="button" class="btn selected" data-mp-join-offer data-focus-id="btn-mp-join-code">JOIN CODE</button>
+            </div>
+            ${
+              st.manualAnswerCode
+                ? `<textarea class="mp-code-box" readonly id="bp-mp-answer-out">${escapeHtml(st.manualAnswerCode)}</textarea>`
+                : ''
+            }
+          </div>
+        </section>
+      </div>
+    `;
+  }
+
   private renderAtprotoTab(): string {
     const activeMap = getMapById(this.selection.mapId);
     const dailyMap = this.dailyRoute ? getMapById(this.dailyRoute.mapId) : null;
@@ -1920,26 +2111,7 @@ export class HudController {
                    <button type="button" class="btn primary" data-at-signin data-focus-id="btn-at-signin">Sign in with Bluesky</button>
                  </div>`
           }
-          <p class="pack-desc">Publish SIM-verified Time Trials (<code>com.mike10010100.blueplate.route</code>) directly to your own PDS and share 1-click ghost challenges on Bluesky.</p>
-
-          <h2 style="margin-top:14px">SkyMatch Decentralized Server Browser</h2>
-          <div class="btn-row" style="margin-bottom:8px">
-            <button type="button" class="btn" data-skymatch-scan data-focus-id="btn-skymatch-scan">Scan Live ATProto Lobbies</button>
-          </div>
-          <p class="pack-desc" style="margin-top:0">${escapeHtml(this.skyMatchStatus)}</p>
-          ${
-            this.discoveredLobbies.length > 0
-              ? `<div style="margin-top:8px;font-family:var(--font-mono);font-size:11px">
-                  ${this.discoveredLobbies
-                    .slice(0, 5)
-                    .map(
-                      (l) =>
-                        `<div>• ${escapeHtml(l.record.hostHandle)} · ${escapeHtml(l.record.mode.toUpperCase())} (${l.record.playerCount}/${l.record.maxPlayers})</div>`,
-                    )
-                    .join('')}
-                 </div>`
-              : ''
-          }
+          <p class="pack-desc">Publish SIM-verified Time Trials (<code>com.mike10010100.blueplate.route</code>) and host live zero-server SkyMatch multiplayer rooms directly on your own PDS.</p>
         </section>
       </div>
     `;
@@ -1980,6 +2152,7 @@ export class HudController {
 
         <div class="modal-tabs" role="tablist">
           <button type="button" class="btn${this.activeTab === 'play' ? ' selected' : ''}" data-menu-tab="play" data-focus-id="tab-play">PLAY &amp; LOADOUT</button>
+          <button type="button" class="btn${this.activeTab === 'multiplayer' ? ' selected' : ''}" data-menu-tab="multiplayer" data-focus-id="tab-multiplayer">MULTIPLAYER${this.netStatus.role !== 'idle' ? ' ●' : ''}</button>
           <button type="button" class="btn${this.activeTab === 'controller' ? ' selected' : ''}" data-menu-tab="controller" data-focus-id="tab-controller">CONTROLLER</button>
           <button type="button" class="btn${this.activeTab === 'atproto' ? ' selected' : ''}" data-menu-tab="atproto" data-focus-id="tab-atproto">ATPROTO</button>
         </div>
@@ -1987,9 +2160,11 @@ export class HudController {
         ${
           this.activeTab === 'play'
             ? this.renderPlayTab()
-            : this.activeTab === 'controller'
-              ? this.renderControllerTab()
-              : this.renderAtprotoTab()
+            : this.activeTab === 'multiplayer'
+              ? this.renderMultiplayerTab()
+              : this.activeTab === 'controller'
+                ? this.renderControllerTab()
+                : this.renderAtprotoTab()
         }
 
         <div class="modal-footer">
@@ -2024,7 +2199,7 @@ export class HudController {
       btn.addEventListener('click', () => {
         this.stopRemapCapture();
         const t = btn.dataset.menuTab;
-        this.activeTab = t === 'controller' || t === 'atproto' ? t : 'play';
+        this.activeTab = t === 'multiplayer' || t === 'controller' || t === 'atproto' ? t : 'play';
         this.renderDialogBody(`tab-${this.activeTab}`);
       });
     });
@@ -2151,16 +2326,150 @@ export class HudController {
       this.renderDialogBody('tab-atproto');
     });
 
+    this.dialog
+      .querySelector<HTMLSelectElement>('[data-mp-region]')
+      ?.addEventListener('change', (e) => {
+        this.mpRegion = (e.target as HTMLSelectElement).value;
+      });
+
+    this.dialog
+      .querySelector<HTMLSelectElement>('[data-mp-visibility]')
+      ?.addEventListener('change', (e) => {
+        this.mpVisibility = (e.target as HTMLSelectElement).value as LobbyVisibility;
+      });
+
+    this.dialog.querySelectorAll<HTMLButtonElement>('[data-mp-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.mpOnlyFollowed = btn.dataset.mpFilter === 'following';
+        this.renderDialogBody(btn.dataset.focusId);
+      });
+    });
+
+    this.dialog.querySelector('[data-mp-quickplay]')?.addEventListener('click', async () => {
+      this.mpInviteFeedback = 'Searching open rooms (3s DID auto-merge if hosting)...';
+      this.renderDialogBody('btn-mp-quickplay');
+      try {
+        this.mpInviteFeedback = await this.callbacks.onQuickPlay({ region: this.mpRegion });
+      } catch (err) {
+        this.mpInviteFeedback = err instanceof Error ? err.message : 'Quick Play failed';
+      }
+      this.renderDialogBody('btn-mp-quickplay');
+    });
+
+    this.dialog.querySelector('[data-mp-host]')?.addEventListener('click', async () => {
+      this.mpInviteFeedback = 'Publishing live SkyMatch room to ATProto PDS...';
+      this.renderDialogBody('btn-mp-host');
+      try {
+        await this.callbacks.onHostAtprotoRoom({
+          visibility: this.mpVisibility,
+          region: this.mpRegion,
+        });
+        this.mpInviteFeedback = 'Live room published on ATProto Jetstream! Drop in or post invite.';
+      } catch (err) {
+        this.mpInviteFeedback = err instanceof Error ? err.message : 'Hosting failed';
+      }
+      this.renderDialogBody('btn-mp-host');
+    });
+
+    this.dialog.querySelector('[data-mp-copy-invite]')?.addEventListener('click', async () => {
+      if (!this.netStatus.inviteUrl) return;
+      try {
+        await navigator.clipboard.writeText(this.netStatus.inviteUrl);
+        this.mpInviteFeedback = 'Copied #match=at://... invite URL to clipboard!';
+      } catch {
+        this.mpInviteFeedback = this.netStatus.inviteUrl;
+      }
+      this.renderDialogBody('btn-mp-copy');
+    });
+
+    this.dialog.querySelector('[data-mp-post-bsky]')?.addEventListener('click', async () => {
+      this.mpInviteFeedback = 'Posting live match invite to Bluesky...';
+      this.renderDialogBody('btn-mp-bsky');
+      try {
+        await this.callbacks.onPostMatchToBluesky();
+        this.mpInviteFeedback = 'Posted live match invite link on Bluesky!';
+      } catch (err) {
+        this.mpInviteFeedback = err instanceof Error ? err.message : 'Bluesky post failed';
+      }
+      this.renderDialogBody('btn-mp-bsky');
+    });
+
+    this.dialog.querySelector('[data-mp-leave]')?.addEventListener('click', async () => {
+      await this.callbacks.onLeaveMultiplayer();
+      this.mpInviteFeedback = 'Left multiplayer session (returned to offline skirmish).';
+      this.renderDialogBody('tab-multiplayer');
+    });
+
+    this.dialog.querySelectorAll<HTMLButtonElement>('[data-mp-join-idx]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = Number(btn.dataset.mpJoinIdx);
+        const target = this.discoveredLobbies[idx];
+        if (!target) return;
+        this.mpInviteFeedback = `Joining @${target.record.hostHandle} via WebRTC Jetstream...`;
+        this.renderDialogBody(`mp-join-${idx}`);
+        try {
+          await this.callbacks.onJoinAtprotoRoom(target.uri);
+          this.mpInviteFeedback = `Connected handshake to @${target.record.hostHandle}!`;
+        } catch (err) {
+          this.mpInviteFeedback = err instanceof Error ? err.message : 'Join failed';
+        }
+        this.renderDialogBody('tab-multiplayer');
+      });
+    });
+
+    this.dialog.querySelector('[data-mp-gen-offer]')?.addEventListener('click', async () => {
+      this.mpInviteFeedback = 'Gathering WebRTC ICE candidates for SKM1: offer...';
+      this.renderDialogBody('btn-mp-gen-offer');
+      try {
+        await this.callbacks.onCreateManualOffer();
+        this.mpInviteFeedback = 'SKM1: offer ready — send to guest and paste their SKMA1: answer!';
+      } catch (err) {
+        this.mpInviteFeedback = err instanceof Error ? err.message : 'Offer generation failed';
+      }
+      this.renderDialogBody('btn-mp-gen-offer');
+    });
+
+    this.dialog.querySelector('[data-mp-accept-answer]')?.addEventListener('click', async () => {
+      const inp = this.dialog.querySelector<HTMLInputElement>('#bp-mp-answer-in');
+      const code = inp?.value.trim() ?? '';
+      if (!code) return;
+      try {
+        await this.callbacks.onAcceptManualAnswer(code);
+        this.mpInviteFeedback = 'Accepted guest SKMA1: answer — opening direct WebRTC link!';
+      } catch (err) {
+        this.mpInviteFeedback = err instanceof Error ? err.message : 'Answer rejected';
+      }
+      this.renderDialogBody('btn-mp-gen-offer');
+    });
+
+    this.dialog.querySelector('[data-mp-join-offer]')?.addEventListener('click', async () => {
+      const inp = this.dialog.querySelector<HTMLInputElement>('#bp-mp-offer-in');
+      const code = inp?.value.trim() ?? '';
+      if (!code) return;
+      this.mpInviteFeedback = 'Processing SKM1: offer & generating SKMA1: answer...';
+      this.renderDialogBody('btn-mp-join-code');
+      try {
+        await this.callbacks.onJoinManualOffer(code);
+        this.mpInviteFeedback = 'SKMA1: answer ready — send it back to the host to connect!';
+      } catch (err) {
+        this.mpInviteFeedback = err instanceof Error ? err.message : 'Offer decode failed';
+      }
+      this.renderDialogBody('btn-mp-join-code');
+    });
+
     this.dialog.querySelector('[data-skymatch-scan]')?.addEventListener('click', async () => {
       this.skyMatchStatus = 'Scanning Bluesky Relay for live BLUEPLATE SkyMatch lobbies...';
       this.renderDialogBody('btn-skymatch-scan');
       try {
-        const list = await this.callbacks.onRefreshSkyMatch();
+        const list = await this.callbacks.onRefreshSkyMatch({
+          onlyFollowed: this.mpOnlyFollowed,
+          region: this.mpRegion,
+        });
         this.discoveredLobbies = list;
         this.skyMatchStatus =
           list.length > 0
             ? `Found ${list.length} live ATProto room(s)!`
-            : 'No public ATProto rooms live right now — play with skiing bots or host in Phase 4!';
+            : 'No public ATProto rooms live right now — click QUICK PLAY or HOST ROOM!';
       } catch (err) {
         this.skyMatchStatus = err instanceof Error ? err.message : 'Relay scan failed';
       }

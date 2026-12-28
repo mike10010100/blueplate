@@ -1,10 +1,12 @@
 import './styles/main.css';
+import { parseAtUri } from '@mike10010100/skymatch';
 import { SoundEngine } from './audio/soundEngine';
 import { ARMOR_CLASSES } from './content/loadouts';
 import { getMapById } from './content/maps';
 import { GamepadUiNavigator } from './input/gamepadNav';
 import { HapticsEngine } from './input/haptics';
 import { InputManager } from './input/inputManager';
+import { BlueplateNetSession, type NetStatusView } from './net/netSession';
 import { BlueplateRenderer } from './render/renderer';
 import { clamp, dist3, forwardFromYawPitch, len3, MS_TO_KMH, SIM_DT } from './sim/detMath';
 import { verifyProofInWorker } from './sim/replayVerifyWorker';
@@ -97,6 +99,69 @@ function createWorldFromSelection(
   );
 }
 
+// Phase 4: Live 60 Hz Multiplayer Session (SkyMatch WebRTC + Client Prediction + Reconciliation)
+const net = new BlueplateNetSession(atproto, {
+  getWorld: () => world,
+  onGuestApplyMatchConfig: (cfg) => {
+    const map = getMapById(cfg.mapId);
+    if (map.id !== currentMap.id) {
+      currentMap = map;
+      renderer.loadMap(map);
+    }
+    currentSelection = {
+      ...currentSelection,
+      mapId: cfg.mapId,
+      mode: cfg.mode,
+    };
+    world = createWorldFromSelection(
+      currentSelection,
+      currentMap,
+      atproto.getIdentity()?.handle ?? 'GUEST',
+      cfg.seed,
+    );
+    world.localHumanId = cfg.yourPlayerId;
+    // Align player slots & handles to exact Host roster
+    for (const meta of cfg.players) {
+      const existing = world.getPlayerById(meta.id);
+      if (existing) {
+        existing.handle = meta.handle;
+        existing.team = meta.team;
+        existing.isBot = meta.isBot;
+        existing.isHuman = !meta.isBot;
+        world.setPlayerLoadout(meta.id, meta.armorClass, meta.pack, meta.weapons);
+      }
+    }
+    const localPl = world.getHuman();
+    input.resetAutoSki();
+    input.setLookAngles(localPl.yaw, localPl.pitch);
+    timeTrial = null;
+    renderer.syncGhost(null);
+    hud.syncSelection(currentSelection);
+  },
+  onRemoteSimEvents: (events) => {
+    const h = world.getHuman();
+    renderer.ingestEvents(events, h.id);
+    hud.ingestEvents(events, world);
+    haptics.ingestEvents(events, h, performance.now());
+    dispatchSoundEvents(events, h);
+  },
+  onRemoteVgs: (msg) => {
+    hud.pushVgsEntry({
+      id: nextVgsId++,
+      timeSec: world.timeSec,
+      senderHandle: msg.senderHandle,
+      team: msg.team,
+      code: msg.code,
+      text: msg.text,
+      scope: msg.scope,
+    });
+    sound.playVgsCallout(msg.text, msg.code === 'VGS' ? 0.92 : 1.08);
+  },
+  onSessionStateChanged: (status) => {
+    hud?.setNetStatus(status);
+  },
+});
+
 async function loadLocalPbGhostForMap(mapId: MapId): Promise<void> {
   const pb = loadLocalPbs()[mapId];
   if (!pb) {
@@ -146,7 +211,7 @@ function startFreshMatch(opts?: {
   activeDailySeed = opts?.dailySeed;
   activeDailyLabel = opts?.dailyLabel ?? null;
 
-  if (currentSelection.mode === 'timetrial') {
+  if (currentSelection.mode === 'timetrial' && net.getRole() === 'idle') {
     timeTrial = new TimeTrialController(currentMap, seed, activeDailySeed);
     if (!opts?.preserveGhost) {
       void loadLocalPbGhostForMap(currentMap.id);
@@ -154,6 +219,10 @@ function startFreshMatch(opts?: {
   } else {
     timeTrial = null;
     renderer.syncGhost(null);
+  }
+
+  if (net.getRole() === 'host') {
+    net.hostBroadcastMatchConfig(world);
   }
 }
 
@@ -164,7 +233,6 @@ function handleTimeTrialFinished(summary: TimeTrialRunSummary): void {
   shareStatus = null;
   sound.playFlagEvent('cap');
 
-  // Release mouse pointer lock cleanly so the player can click Publish / Share / Retry immediately
   if (document.pointerLockElement) {
     document.exitPointerLock();
   }
@@ -173,7 +241,6 @@ function handleTimeTrialFinished(summary: TimeTrialRunSummary): void {
     finishedRun = packaged;
     finishedIsNewPb = saveLocalPb(packaged);
     if (finishedIsNewPb) {
-      // Immediately update ghost to the new PB for instant next-attempt racing!
       activeGhostFrames = [...summary.ghostFrames];
       activeGhostLabel = 'YOUR PB';
       activeGhostTimeMs = packaged.timeMs;
@@ -201,6 +268,7 @@ function triggerQuickVgs(code: 'VGS' | 'VGW'): void {
     text,
     scope: 'global',
   });
+  net.sendVgsBroadcast(code, text, 'global');
   sound.unlock();
   sound.playVgsCallout(text, pitch);
 }
@@ -217,10 +285,6 @@ function toggleMenu(): void {
   }
 }
 
-/**
- * Compute gentle controller aim-slowdown factor (0.64..1.0) when the player's crosshair
- * passes within 6.5° of an enemy player or practice drone within 140m.
- */
 function computeControllerAimSlowdown(w: GameWorld, yaw: number, pitch: number): number {
   const h = w.getHuman();
   if (!h.alive) return 1.0;
@@ -234,7 +298,7 @@ function computeControllerAimSlowdown(w: GameWorld, yaw: number, pitch: number):
 
   for (let i = 0; i < w.players.length; i++) {
     const t = w.players[i];
-    if (!t.alive || t.isHuman) continue;
+    if (!t.alive || t.id === h.id) continue;
     if (w.config.mode !== 'rabbit' && t.team === h.team) continue;
     const dx = t.pos.x - eyeX;
     const dy = t.pos.y + 1.1 - eyeY;
@@ -277,6 +341,7 @@ const input = new InputManager(canvas, {
         text: leaf.text,
         scope: leaf.scope,
       });
+      net.sendVgsBroadcast(leaf.code, leaf.text, leaf.scope);
       sound.playVgsCallout(leaf.text, leaf.pitch);
       return true;
     }
@@ -289,6 +354,7 @@ const input = new InputManager(canvas, {
     currentSelection.thirdPerson = renderer.thirdPerson;
   },
   onQuickRespawn: () => {
+    if (net.getRole() === 'guest') return;
     if (currentSelection.mode === 'timetrial') {
       startFreshMatch({
         seed: timeTrial?.seed,
@@ -317,10 +383,15 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
     sound.setMuted(sel.muted);
     sound.unlock();
 
-    if (restartMatch || modeChanged || mapChanged) {
+    if (net.getRole() === 'guest') {
+      // Guest updates loadout authoritatively via Host control channel
+      world.setHumanLoadout(sel.armorClass, sel.pack, sel.weapons);
+      net.sendLoadoutRequest(sel.armorClass, sel.pack, sel.weapons);
+    } else if (restartMatch || modeChanged || mapChanged) {
       startFreshMatch();
     } else {
       world.setHumanLoadout(sel.armorClass, sel.pack, sel.weapons);
+      net.sendLoadoutRequest(sel.armorClass, sel.pack, sel.weapons);
       if (input.isUsingGamepad() && input.getBindings().autoSkiOnSpawn) {
         input.resetAutoSki();
       }
@@ -332,15 +403,73 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
     await atproto.signIn(handle);
   },
   onAtprotoSignOut: async () => {
+    await net.leave();
     await atproto.signOut();
     world.getHuman().handle = 'YOU';
   },
-  onRefreshSkyMatch: async () => {
+  onRefreshSkyMatch: async (opts) => {
     return atproto.lobbyBrowser.refresh({
       gameId: 'blueplate',
-      region: 'all',
+      region: opts.region === 'global' ? 'all' : opts.region,
+      onlyFollowed: opts.onlyFollowed,
       onlyOpenSlots: true,
     });
+  },
+  onHostAtprotoRoom: async (opts) => {
+    if (currentSelection.mode === 'timetrial') {
+      currentSelection.mode = 'ctf';
+      hud.syncSelection(currentSelection);
+      startFreshMatch();
+    }
+    await net.hostAtprotoRoom({
+      mode: currentSelection.mode,
+      mapId: currentSelection.mapId,
+      visibility: opts.visibility,
+      region: opts.region,
+    });
+  },
+  onQuickPlay: async (opts) => {
+    if (currentSelection.mode === 'timetrial') {
+      currentSelection.mode = 'ctf';
+      hud.syncSelection(currentSelection);
+      startFreshMatch();
+    }
+    const res = await net.runQuickPlay({
+      mode: currentSelection.mode,
+      mapId: currentSelection.mapId,
+      region: opts.region,
+    });
+    if (res.action === 'joined_existing') {
+      return `Joined open lobby hosted by @${res.lobby?.record.hostHandle ?? 'peer'}!`;
+    }
+    if (res.action === 'merged_into_peer') {
+      return `Auto-merged via DID tie-breaker into @${res.lobby?.record.hostHandle ?? 'peer'}!`;
+    }
+    return 'Hosting new Quick-Play room on ATProto Jetstream — waiting for challengers!';
+  },
+  onJoinAtprotoRoom: async (lobbyUri) => {
+    await net.joinAtprotoRoom(lobbyUri);
+  },
+  onCreateManualOffer: async () => {
+    if (currentSelection.mode === 'timetrial') {
+      currentSelection.mode = 'ctf';
+      hud.syncSelection(currentSelection);
+      startFreshMatch();
+    }
+    return net.createManualOffer(currentSelection.mode, currentSelection.mapId);
+  },
+  onAcceptManualAnswer: async (code) => {
+    await net.acceptManualAnswer(code);
+  },
+  onJoinManualOffer: async (code) => {
+    return net.joinManualOffer(code);
+  },
+  onPostMatchToBluesky: async () => {
+    await net.postInviteToBluesky();
+  },
+  onLeaveMultiplayer: async () => {
+    await net.leave();
+    startFreshMatch();
   },
   onRetryTimeTrial: () => {
     startFreshMatch({
@@ -374,6 +503,9 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
   },
   onRaceDailyRoute: () => {
     if (!dailyRoute) return;
+    if (net.isMultiplayerActive()) {
+      void net.leave();
+    }
     const spec = ARMOR_CLASSES[dailyRoute.armorClass];
     currentSelection = {
       ...currentSelection,
@@ -398,6 +530,9 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
   },
   onRaceLeaderboardGhost: async (entry: RouteLeaderboardEntry) => {
     try {
+      if (net.isMultiplayerActive()) {
+        await net.leave();
+      }
       const frames = await decodeGhostBP1(entry.record.ghost);
       activeGhostFrames = frames;
       activeGhostLabel = entry.handle;
@@ -462,7 +597,6 @@ const gamepadNav = new GamepadUiNavigator({
   },
 });
 
-// PS5 DualSense hardware Touchpad Click via WebHID always toggles menu seamlessly!
 haptics.dualSense.onTouchpadClick(() => {
   if (!hud.isCapturingRemap()) toggleMenu();
 });
@@ -470,11 +604,28 @@ haptics.dualSense.onStatusChange(() => {
   hud.refreshDualSenseUi();
 });
 
-// Initialize ATProto OAuth session + drand Daily Route + #ghost=at://... deep-link loader in background
+// Extract optional `#match=at://...` deep link (from Bluesky match invite posts!)
+function extractMatchUriFromHash(hash: string): string | null {
+  const m = /#?match=([^&]+)/i.exec(hash.trim());
+  if (!m) return null;
+  try {
+    const decoded = decodeURIComponent(m[1]);
+    return parseAtUri(decoded) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+const pendingMatchUri = extractMatchUriFromHash(window.location.hash);
+
+// Initialize ATProto OAuth session + drand Daily Route + #ghost / #match deep-links
 void atproto.init().then((identity) => {
   if (identity) {
     hud.setAtprotoHandle(identity.handle);
     world.getHuman().handle = `@${identity.handle}`;
+    if (pendingMatchUri) {
+      void net.joinAtprotoRoom(pendingMatchUri).catch(() => {});
+    }
   }
 });
 
@@ -520,6 +671,8 @@ declare global {
         hp: number;
         energy: number;
         playerCount: number;
+        humanId: number;
+        pos: { x: number; y: number; z: number };
         projectileCount: number;
         bluePlates: number;
         teamScores: [number, number];
@@ -533,11 +686,20 @@ declare global {
         rabbitHolderId: number | null;
         timeTrialPhase: string | null;
         timeTrialMs: number;
+        net: NetStatusView;
       };
       selectMap: (mapId: MapId) => void;
       startMode: (mode: GameModeId) => void;
       triggerVgsShazbot: () => void;
       stageCombatTargetInFront?: () => void;
+      p2p: {
+        createManualOffer: () => Promise<string>;
+        acceptManualAnswer: (code: string) => Promise<void>;
+        joinManualOffer: (code: string) => Promise<string>;
+        leave: () => Promise<void>;
+        getStatus: () => NetStatusView;
+        getPlayerPos: (playerId: number) => { x: number; y: number; z: number } | null;
+      };
     };
   }
 }
@@ -554,6 +716,8 @@ window.__BLUEPLATE__ = {
       hp: Math.round(h.hp),
       energy: Math.round(h.energy),
       playerCount: world.players.length,
+      humanId: h.id,
+      pos: { x: h.pos.x, y: h.pos.y, z: h.pos.z },
       projectileCount: world.projectiles.length,
       bluePlates: h.bluePlates,
       teamScores: [...world.teamScores] as [number, number],
@@ -567,6 +731,7 @@ window.__BLUEPLATE__ = {
       rabbitHolderId: world.rabbitHolderId,
       timeTrialPhase: timeTrial?.phase ?? null,
       timeTrialMs: timeTrial?.elapsedMs ?? 0,
+      net: net.getStatus(),
     };
   },
   selectMap: (mapId: MapId) => {
@@ -585,10 +750,9 @@ window.__BLUEPLATE__ = {
   stageCombatTargetInFront: () => {
     const h = world.getHuman();
     const enemy = world.players.find(
-      (pl) => (world.config.mode === 'rabbit' ? !pl.isHuman : pl.team !== h.team) && pl.alive,
+      (pl) => (world.config.mode === 'rabbit' ? pl.id !== h.id : pl.team !== h.team) && pl.alive,
     );
     if (!enemy) return;
-    // Level pitch gently upward into clear sky if aimed into steep downhill terrain
     const aimPitch = Math.max(0.04, h.pitch);
     h.pitch = aimPitch;
     input.setLookAngles(h.yaw, aimPitch);
@@ -599,11 +763,21 @@ window.__BLUEPLATE__ = {
     const aimY = h.pos.y + 1.65 + dir.y * dist;
     const ty = Math.max(world.map.heightAt(tx, tz) + 2.2, aimY - 1.0);
     enemy.pos = { x: tx, y: ty, z: tz };
-    // Match 50% Spinfusor inheritance velocity so a moving 300+ km/h shot scores a real midair Blue Plate!
     enemy.vel = { x: h.vel.x * 0.5, y: h.vel.y * 0.5 + 1.2, z: h.vel.z * 0.5 };
     enemy.grounded = false;
     enemy.hp = enemy.maxHp;
     h.fireCooldown = 0;
+  },
+  p2p: {
+    createManualOffer: () => net.createManualOffer(currentSelection.mode, currentSelection.mapId),
+    acceptManualAnswer: (code: string) => net.acceptManualAnswer(code),
+    joinManualOffer: (code: string) => net.joinManualOffer(code),
+    leave: () => net.leave(),
+    getStatus: () => net.getStatus(),
+    getPlayerPos: (playerId: number) => {
+      const pl = world.getPlayerById(playerId);
+      return pl ? { x: pl.pos.x, y: pl.pos.y, z: pl.pos.z } : null;
+    },
   },
 };
 
@@ -617,7 +791,6 @@ function frame(nowMs: number): void {
   const frameDt = Math.min(0.05, Math.max(0, (nowMs - lastTimeMs) / 1000));
   lastTimeMs = nowMs;
 
-  // Poll controller UI navigator (when menu open) AND independent twin-stick camera (when playing)
   gamepadNav.poll(nowMs);
   const b = input.getBindings();
   const aimSlowdown =
@@ -629,12 +802,15 @@ function frame(nowMs: number): void {
   const rawHumanInput = input.sampleInput();
   accumulator += frameDt;
 
+  const netRole = net.getRole();
   let steps = 0;
   while (accumulator >= SIM_DT && steps < 8) {
-    if (timeTrial) {
+    if (netRole === 'guest') {
+      // Guest: 0 ms Client-Side Prediction (flushes freshest 4-frame C2H bundle after step loop)
+      net.guestStepPrediction(world, rawHumanInput);
+    } else if (timeTrial && netRole === 'idle') {
       const prepared = timeTrial.prepareInputForStep(rawHumanInput);
       if (timeTrial.phase === 'armed') {
-        // Freeze physics cleanly at exact tick 0 until first movement/ski/jet/fire input so BP2 replay is 100% bit-exact!
         const hArmed = world.getHuman();
         hArmed.yaw = rawHumanInput.yaw;
         hArmed.pitch = clamp(rawHumanInput.pitch, -1.48, 1.48);
@@ -661,8 +837,15 @@ function frame(nowMs: number): void {
         handleTimeTrialFinished(summary);
       }
     } else {
-      const events = world.step(rawHumanInput, SIM_DT);
+      // Offline skirmish OR Authoritative P2P Host stepping remote human inputs!
+      const remoteInputs =
+        netRole === 'host' ? net.hostCollectRemoteInputs(world, nowMs) : undefined;
+      const events = world.step(rawHumanInput, SIM_DT, remoteInputs);
       const h = world.getHuman();
+
+      if (netRole === 'host') {
+        net.hostAfterStep(world, events, nowMs);
+      }
 
       renderer.ingestEvents(events, h.id);
       hud.ingestEvents(events, world);
@@ -672,6 +855,11 @@ function frame(nowMs: number): void {
 
     accumulator -= SIM_DT;
     steps++;
+  }
+
+  if (netRole === 'guest') {
+    net.guestFlushInputBundle(nowMs);
+    net.guestRenderFrame(world, frameDt, nowMs);
   }
 
   // Sync holographic 3D ghost rig during Time Trial
@@ -703,12 +891,11 @@ function frame(nowMs: number): void {
     nowMs,
   });
 
-  renderer.render(world, frameDt);
+  renderer.render(world, frameDt, netRole === 'guest' ? net.prediction.smoothOffset : undefined);
   const tacticalMarkers = hud.isMenuOpen()
     ? []
     : renderer.computeTacticalMarkers(world, ghostSample, activeGhostLabel);
 
-  // Build Time Trial HUD snapshot if active
   let ttSnapshot: TimeTrialHudSnapshot | undefined;
   if (timeTrial) {
     const localPb = loadLocalPbs()[currentMap.id];
@@ -754,7 +941,7 @@ function frame(nowMs: number): void {
 }
 
 function dispatchSoundEvents(
-  events: ReturnType<GameWorld['step']>,
+  events: readonly ReturnType<GameWorld['step']>[number][],
   h: ReturnType<GameWorld['getHuman']>,
 ): void {
   for (const ev of events) {
