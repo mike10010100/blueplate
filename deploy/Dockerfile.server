@@ -1,0 +1,38 @@
+# Headless 120 Hz 16v16 BLUEPLATE Dedicated Server
+# Build from the parent workspace containing `blueplate/` and `skymatch/`:
+#   docker build -f blueplate/deploy/Dockerfile.server -t blueplate-server .
+# Run:
+#   docker run -p 8787:8787 -e BLUEPLATE_BOTS_PER_TEAM=16 blueplate-server
+
+FROM node:22-alpine AS builder
+WORKDIR /workspace
+
+COPY skymatch/package*.json ./skymatch/
+COPY skymatch/tsconfig.json ./skymatch/
+COPY skymatch/src ./skymatch/src
+RUN cd skymatch && npm ci && npm run build
+
+COPY blueplate/package*.json ./blueplate/
+COPY blueplate/tsconfig.json ./blueplate/
+COPY blueplate/src ./blueplate/src
+COPY blueplate/server ./blueplate/server
+RUN cd blueplate && npm ci
+
+FROM node:22-alpine AS runtime
+WORKDIR /workspace/blueplate
+ENV NODE_ENV=production
+ENV PORT=8787
+ENV HOST=0.0.0.0
+ENV BLUEPLATE_BOTS_PER_TEAM=16
+ENV BLUEPLATE_MODE=ctf
+ENV BLUEPLATE_MAP=katabatic-spire
+ENV BLUEPLATE_BASE_PLAY=true
+
+COPY --from=builder /workspace/skymatch /workspace/skymatch
+COPY --from=builder /workspace/blueplate /workspace/blueplate
+
+EXPOSE 8787
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s \
+  CMD wget -qO- http://127.0.0.1:${PORT}/health || exit 1
+
+CMD ["npx", "tsx", "server/index.ts"]

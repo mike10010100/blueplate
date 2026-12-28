@@ -50,6 +50,9 @@ export interface BlueplateNetCallbacks {
     seed: number;
     yourPlayerId: number;
     players: PlayerMetaEntry[];
+    botsPerTeam?: number;
+    basePlayEnabled?: boolean;
+    dedicated?: boolean;
   }) => void;
   onRemoteSimEvents: (events: readonly SimEvent[]) => void;
   onRemoteVgs: (msg: {
@@ -64,6 +67,8 @@ export interface BlueplateNetCallbacks {
 
 export interface NetStatusView {
   role: SessionRole;
+  isDedicated: boolean;
+  dedicatedUrl: string | null;
   roomId: string;
   lobbyUri: string | null;
   inviteUrl: string | null;
@@ -126,6 +131,14 @@ export class BlueplateNetSession {
   private guestHostPlayerId = 1;
   private guestLastHostAlive = true;
 
+  // Phase 6: Optional Dedicated 16v16 WebSocket Transport (zero NAT, shares exact binary protocol!)
+  private dedicatedWs: WebSocket | null = null;
+  private dedicatedUrl: string | null = null;
+  private dedicatedState = 'Offline';
+  private dedicatedRttMs = 0;
+  private dedicatedRosterCount = 0;
+  private dedicatedPingTimer: ReturnType<typeof setInterval> | null = null;
+
   private lastSnapshot: SessionSnapshot;
 
   constructor(atproto: BlueplateAtprotoClient, callbacks: BlueplateNetCallbacks) {
@@ -173,17 +186,57 @@ export class BlueplateNetSession {
   }
 
   getRole(): SessionRole {
+    if (this.dedicatedWs !== null) return 'guest';
     return this.skyMatch.getRole();
   }
 
+  isDedicatedActive(): boolean {
+    return this.dedicatedWs !== null;
+  }
+
   isMultiplayerActive(): boolean {
-    return this.skyMatch.getRole() !== 'idle';
+    return this.dedicatedWs !== null || this.skyMatch.getRole() !== 'idle';
   }
 
   getStatus(): NetStatusView {
     const watchdog = this.hostWatchdog.getReport();
+    if (this.dedicatedWs !== null) {
+      return {
+        role: 'guest',
+        isDedicated: true,
+        dedicatedUrl: this.dedicatedUrl,
+        roomId: 'DEDICATED-16v16',
+        lobbyUri: null,
+        inviteUrl: null,
+        manualOfferCode: null,
+        manualAnswerCode: null,
+        signalingState: this.dedicatedState,
+        iceWarning: null,
+        connectedPeerCount: Math.max(0, this.dedicatedRosterCount - 1),
+        averageRttMs: this.dedicatedRttMs,
+        interpDelayMs: this.interpolator.jitter.getRecommendedInterpDelayMs(),
+        hostAnomalyFlagged: false,
+        hostAnomalyReason: null,
+        peers: [
+          {
+            peerId: 'dedicated-server',
+            slot: 0,
+            did: 'dedicated-server',
+            handle: this.dedicatedUrl ?? 'Dedicated Server',
+            isHost: true,
+            ready: true,
+            connected: this.dedicatedWs.readyState === WebSocket.OPEN,
+            rttMs: this.dedicatedRttMs,
+            jitterMs: 0,
+            packetLoss: 0,
+          },
+        ],
+      };
+    }
     return {
       role: this.lastSnapshot.role,
+      isDedicated: false,
+      dedicatedUrl: null,
       roomId: this.lastSnapshot.roomId,
       lobbyUri: this.lastSnapshot.lobbyUri,
       inviteUrl: this.lastSnapshot.inviteUrl,
@@ -273,8 +326,139 @@ export class BlueplateNetSession {
   }
 
   async joinAtprotoRoom(lobbyUri: string): Promise<SessionSnapshot> {
+    this.disconnectDedicatedWs();
     this.resetNetState();
     return this.skyMatch.joinAtprotoLobby(lobbyUri);
+  }
+
+  /**
+   * Connects cleanly to a headless 16v16 BLUEPLATE Dedicated WebSocket Server (`ws://` / `wss://`),
+   * sharing the exact same 0 ms Client-Side Prediction, Adaptive Jitter Interpolation, and zero-GC binary protocol!
+   */
+  async joinDedicatedServer(
+    rawUrl: string,
+    opts?: {
+      handle?: string;
+      tribeTag?: string;
+      armorClass?: ArmorClassId;
+      pack?: PackId;
+      weapons?: [WeaponId, WeaponId];
+    },
+  ): Promise<void> {
+    const url = rawUrl.trim();
+    if (!/^wss?:\/\/.+/i.test(url)) {
+      throw new Error('Enter a valid ws:// or wss:// dedicated server URL');
+    }
+    await this.leave();
+    this.resetNetState();
+    this.dedicatedUrl = url;
+    this.dedicatedState = `Connecting to ${url}...`;
+    this.dedicatedRttMs = 0;
+    this.dedicatedRosterCount = 0;
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(url);
+      ws.binaryType = 'arraybuffer';
+      this.dedicatedWs = ws;
+      this.emitStatus();
+
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          ws.close();
+          reject(new Error(`Timed out connecting to dedicated server ${url}`));
+        }
+      }, 8000);
+
+      ws.addEventListener('open', () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+        }
+        this.dedicatedState = `Connected to Dedicated 16v16 Server (${url})`;
+        const id = this.atproto.getIdentity();
+        const hello: BlueplateControlMessage = {
+          kind: 'ws_hello',
+          handle: opts?.handle ?? id?.handle ?? 'Pilot',
+          did: id?.did,
+          tribeTag: opts?.tribeTag,
+          armorClass: opts?.armorClass,
+          pack: opts?.pack,
+          weapons: opts?.weapons,
+        };
+        ws.send(JSON.stringify(hello));
+
+        // 2-second RTT ping loop
+        this.dedicatedPingTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                kind: 'ping',
+                t: performance.now(),
+              } satisfies BlueplateControlMessage),
+            );
+          }
+        }, 2000);
+        ws.send(
+          JSON.stringify({ kind: 'ping', t: performance.now() } satisfies BlueplateControlMessage),
+        );
+        this.emitStatus();
+        resolve();
+      });
+
+      ws.addEventListener('message', (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          this.handleGuestRealtimeBinary(ev.data, true);
+        } else if (typeof ev.data === 'string') {
+          try {
+            const msg = JSON.parse(ev.data) as Partial<BlueplateControlMessage>;
+            if (msg.kind === 'pong' && typeof msg.t === 'number') {
+              this.dedicatedRttMs = Math.max(1, Math.round(performance.now() - msg.t));
+              this.emitStatus();
+              return;
+            }
+            this.handleGuestControlMessage(msg, 'DEDICATED');
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+      });
+
+      ws.addEventListener('error', () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          this.disconnectDedicatedWs();
+          reject(new Error(`WebSocket connection failed for ${url}`));
+        }
+      });
+
+      ws.addEventListener('close', () => {
+        if (this.dedicatedWs === ws) {
+          this.disconnectDedicatedWs();
+          this.emitStatus();
+        }
+      });
+    });
+  }
+
+  private disconnectDedicatedWs(): void {
+    if (this.dedicatedPingTimer) {
+      clearInterval(this.dedicatedPingTimer);
+      this.dedicatedPingTimer = null;
+    }
+    if (this.dedicatedWs) {
+      const ws = this.dedicatedWs;
+      this.dedicatedWs = null;
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close(1000, 'Client left server');
+      }
+    }
+    this.dedicatedUrl = null;
+    this.dedicatedState = 'Offline';
+    this.dedicatedRttMs = 0;
+    this.dedicatedRosterCount = 0;
   }
 
   async createManualOffer(mode: GameModeId, mapId: MapId): Promise<string> {
@@ -323,8 +507,10 @@ export class BlueplateNetSession {
   }
 
   async leave(): Promise<void> {
+    this.disconnectDedicatedWs();
     this.resetNetState();
     await this.skyMatch.leave();
+    this.emitStatus();
   }
 
   // ==================== CONTROL MESSAGES & ROSTER SYNC ====================
@@ -452,6 +638,17 @@ export class BlueplateNetSession {
   }
 
   sendLoadoutRequest(armorClass: ArmorClassId, pack: PackId, weapons: [WeaponId, WeaponId]): void {
+    if (this.dedicatedWs?.readyState === WebSocket.OPEN) {
+      this.dedicatedWs.send(
+        JSON.stringify({
+          kind: 'loadout_request',
+          armorClass,
+          pack,
+          weapons,
+        } satisfies BlueplateControlMessage),
+      );
+      return;
+    }
     if (this.skyMatch.getRole() === 'guest') {
       this.skyMatch.sendAppControl({
         kind: 'loadout_request',
@@ -471,14 +668,82 @@ export class BlueplateNetSession {
   sendVgsBroadcast(code: string, text: string, scope: 'team' | 'global'): void {
     if (!this.isMultiplayerActive()) return;
     const h = this.callbacks.getWorld().getHuman();
-    this.skyMatch.sendAppControl({
+    const payload: BlueplateControlMessage = {
       kind: 'vgs',
       code,
       text,
       scope,
       senderHandle: h.handle,
       team: h.team,
-    } satisfies BlueplateControlMessage);
+    };
+    if (this.dedicatedWs?.readyState === WebSocket.OPEN) {
+      this.dedicatedWs.send(JSON.stringify(payload));
+      return;
+    }
+    this.skyMatch.sendAppControl(payload);
+  }
+
+  private handleGuestControlMessage(
+    msg: Partial<BlueplateControlMessage>,
+    fallbackHandle: string,
+  ): void {
+    if (msg.kind === 'jip_init' && msg.mapId && msg.mode && typeof msg.yourPlayerId === 'number') {
+      this.prediction.reset();
+      this.interpolator.reset();
+      this.hostWatchdog.reset();
+      this.guestHostPlayerId = msg.hostPlayerId ?? 1;
+      this.guestLastHostAlive = true;
+      if (this.dedicatedWs) {
+        this.dedicatedRosterCount = msg.players?.length ?? 0;
+        this.emitStatus();
+      }
+      this.callbacks.onGuestApplyMatchConfig({
+        mapId: msg.mapId,
+        mode: msg.mode,
+        seed: msg.seed ?? 20261227,
+        yourPlayerId: msg.yourPlayerId,
+        players: msg.players ?? [],
+        botsPerTeam: msg.botsPerTeam,
+        basePlayEnabled: msg.basePlayEnabled,
+        dedicated: msg.dedicated,
+      });
+    } else if (msg.kind === 'roster_sync' && Array.isArray(msg.players)) {
+      if (this.dedicatedWs) {
+        this.dedicatedRosterCount = msg.players.length;
+      }
+      const world = this.callbacks.getWorld();
+      for (const entry of msg.players) {
+        const pl = world.getPlayerById(entry.id);
+        if (pl) {
+          pl.handle = entry.handle;
+          pl.team = entry.team;
+          pl.isBot = entry.isBot;
+          pl.isHuman = !entry.isBot;
+          pl.armorClass = entry.armorClass;
+          pl.pack = entry.pack;
+          pl.weapons = [...entry.weapons];
+        }
+      }
+    } else if (msg.kind === 'sim_events' && Array.isArray(msg.events)) {
+      // Layer 3 watchdog: track Host fire cadence if Host fired (P2P mode)
+      if (!this.dedicatedWs) {
+        const nowMs = performance.now();
+        for (const ev of msg.events) {
+          if (ev.type === 'weapon_fire' && ev.actorId === this.guestHostPlayerId) {
+            this.hostWatchdog.observeHostFire(nowMs);
+          }
+        }
+      }
+      this.callbacks.onRemoteSimEvents(msg.events);
+    } else if (msg.kind === 'vgs' && typeof msg.code === 'string' && typeof msg.text === 'string') {
+      this.callbacks.onRemoteVgs({
+        code: msg.code,
+        text: msg.text,
+        scope: msg.scope ?? 'global',
+        senderHandle: msg.senderHandle ?? fallbackHandle,
+        team: msg.team ?? 0,
+      });
+    }
   }
 
   private handleControlMessage(fromSlot: number, raw: unknown, peer: PeerSummary): void {
@@ -487,60 +752,7 @@ export class BlueplateNetSession {
     const role = this.skyMatch.getRole();
 
     if (role === 'guest') {
-      if (
-        msg.kind === 'jip_init' &&
-        msg.mapId &&
-        msg.mode &&
-        typeof msg.yourPlayerId === 'number'
-      ) {
-        this.prediction.reset();
-        this.interpolator.reset();
-        this.hostWatchdog.reset();
-        this.guestHostPlayerId = msg.hostPlayerId ?? 1;
-        this.guestLastHostAlive = true;
-        this.callbacks.onGuestApplyMatchConfig({
-          mapId: msg.mapId,
-          mode: msg.mode,
-          seed: msg.seed ?? 20261227,
-          yourPlayerId: msg.yourPlayerId,
-          players: msg.players ?? [],
-        });
-      } else if (msg.kind === 'roster_sync' && Array.isArray(msg.players)) {
-        const world = this.callbacks.getWorld();
-        for (const entry of msg.players) {
-          const pl = world.getPlayerById(entry.id);
-          if (pl) {
-            pl.handle = entry.handle;
-            pl.team = entry.team;
-            pl.isBot = entry.isBot;
-            pl.isHuman = !entry.isBot;
-            pl.armorClass = entry.armorClass;
-            pl.pack = entry.pack;
-            pl.weapons = [...entry.weapons];
-          }
-        }
-      } else if (msg.kind === 'sim_events' && Array.isArray(msg.events)) {
-        // Layer 3 watchdog: track Host fire cadence if Host fired
-        const nowMs = performance.now();
-        for (const ev of msg.events) {
-          if (ev.type === 'weapon_fire' && ev.actorId === this.guestHostPlayerId) {
-            this.hostWatchdog.observeHostFire(nowMs);
-          }
-        }
-        this.callbacks.onRemoteSimEvents(msg.events);
-      } else if (
-        msg.kind === 'vgs' &&
-        typeof msg.code === 'string' &&
-        typeof msg.text === 'string'
-      ) {
-        this.callbacks.onRemoteVgs({
-          code: msg.code,
-          text: msg.text,
-          scope: msg.scope ?? 'global',
-          senderHandle: msg.senderHandle ?? peer.handle,
-          team: msg.team ?? 0,
-        });
-      }
+      this.handleGuestControlMessage(msg, peer.handle);
       return;
     }
 
@@ -616,24 +828,31 @@ export class BlueplateNetSession {
     }
 
     if (role === 'guest') {
-      const snap = decodeH2CSnapshot(buffer);
-      if (!snap) return;
-      if (!this.interpolator.pushSnapshot(snap, nowMs)) return;
+      this.handleGuestRealtimeBinary(buffer, false);
+    }
+  }
 
-      const world = this.callbacks.getWorld();
-      const localPlayer = world.getHuman();
-      const authSelf = snap.players.find((pl) => pl.id === localPlayer.id);
-      if (authSelf) {
-        this.prediction.reconcile(
-          authSelf,
-          snap.lastAckedInputSeq,
-          localPlayer,
-          world.map,
-          world.timeSec,
-        );
-      }
+  private handleGuestRealtimeBinary(buffer: ArrayBuffer, isDedicated: boolean): void {
+    const nowMs = performance.now();
+    const snap = decodeH2CSnapshot(buffer);
+    if (!snap) return;
+    if (!this.interpolator.pushSnapshot(snap, nowMs)) return;
 
-      // Layer 3 Anti-Cheat: observe Host's own kinematic stream for impossible speed/teleport tampering
+    const world = this.callbacks.getWorld();
+    const localPlayer = world.getHuman();
+    const authSelf = snap.players.find((pl) => pl.id === localPlayer.id);
+    if (authSelf) {
+      this.prediction.reconcile(
+        authSelf,
+        snap.lastAckedInputSeq,
+        localPlayer,
+        world.map,
+        world.timeSec,
+      );
+    }
+
+    // Layer 3 Anti-Cheat (P2P Host Watchdog — dedicated servers are already authoritative!)
+    if (!isDedicated) {
       const authHost = snap.players.find((pl) => pl.id === this.guestHostPlayerId);
       if (authHost) {
         const respawned = !this.guestLastHostAlive && authHost.alive;
@@ -751,7 +970,11 @@ export class BlueplateNetSession {
     if (nowMs - this.lastGuestSendMs >= GUEST_INPUT_SEND_INTERVAL_MS) {
       this.lastGuestSendMs = nowMs;
       const buf = encodeC2HInputBundle(this.guestRecentFrames);
-      this.skyMatch.sendRealtimeBinary(buf);
+      if (this.dedicatedWs?.readyState === WebSocket.OPEN) {
+        this.dedicatedWs.send(buf);
+      } else {
+        this.skyMatch.sendRealtimeBinary(buf);
+      }
     }
   }
 

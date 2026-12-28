@@ -1,0 +1,110 @@
+# ==============================================================================
+# BLUEPLATE + SkyMatch — Production `skybase` Micro-AppView Configuration
+# ==============================================================================
+# Zero-custody ATProto Jetstream indexer accelerating global Server Browser
+# queries, SIM-verified Flag-Route leaderboards, Map Forge arenas, and Tribes!
+#
+# All user data remains 100% sovereign on each player's ATProto PDS; this
+# Micro-AppView is a purely rebuildable read cache from the public Jetstream.
+
+[service]
+name = "blueplate-skybase"
+listen = "0.0.0.0:8080"
+database = "sqlite:///data/blueplate-skybase.db"
+cors_origins = [
+  "https://blueplate.mike10010100.com",
+  "http://127.0.0.1:5173",
+  "http://localhost:5173"
+]
+
+[jetstream]
+endpoints = [
+  "wss://jetstream2.us-east.bsky.network/subscribe",
+  "wss://jetstream1.us-west.bsky.network/subscribe"
+]
+collections = [
+  "com.mike10010100.skymatch.lobby",
+  "com.mike10010100.blueplate.route",
+  "com.mike10010100.blueplate.map",
+  "com.mike10010100.blueplate.tribe"
+]
+cursor_file = "/data/jetstream.cursor"
+backfill_on_boot = true
+
+# 1. Live Server Browser (P2P WebRTC rooms + Dedicated 16v16 WS servers)
+[[projections]]
+collection = "com.mike10010100.skymatch.lobby"
+table = "skymatch_lobbies"
+ttl_field = "expiresAt"
+indexes = [
+  ["gameId", "status", "region"],
+  ["gameId", "transport", "mode"],
+  ["did"]
+]
+
+# 2. Flag-Route Time Trial Leaderboards (with inline BP1: ghost + BP2: proof)
+[[projections]]
+collection = "com.mike10010100.blueplate.route"
+table = "blueplate_routes"
+indexes = [
+  ["mapId", "timeMs"],
+  ["dailySeed", "timeMs"],
+  ["did", "createdAt"]
+]
+
+# 3. Community Map Forge Arenas (compact BPM1: Catmull-Rom heightfields)
+[[projections]]
+collection = "com.mike10010100.blueplate.map"
+table = "blueplate_maps"
+indexes = [
+  ["biome", "createdAt"],
+  ["did", "createdAt"]
+]
+
+# 4. Sovereign Tribes / Clans
+[[projections]]
+collection = "com.mike10010100.blueplate.tribe"
+table = "blueplate_tribes"
+indexes = [
+  ["tag"],
+  ["createdAt"],
+  ["did"]
+]
+
+[endpoints]
+# Fast filtered XRPC read queries (optional Tier 1 acceleration for LobbyBrowser)
+"com.mike10010100.skymatch.listLobbies" = """
+  SELECT uri, cid, did, record_json
+  FROM skymatch_lobbies
+  WHERE json_extract(record_json, '$.gameId') = :gameId
+    AND datetime(json_extract(record_json, '$.expiresAt')) > datetime('now')
+    AND (:region IS NULL OR :region = 'all' OR json_extract(record_json, '$.region') = :region)
+    AND (:mode IS NULL OR json_extract(record_json, '$.mode') = :mode)
+  ORDER BY json_extract(record_json, '$.transport') = 'dedicated-ws' DESC,
+           json_extract(record_json, '$.playerCount') DESC
+  LIMIT COALESCE(:limit, 50)
+"""
+
+"com.mike10010100.blueplate.getRouteLeaderboard" = """
+  SELECT uri, cid, did, record_json
+  FROM blueplate_routes
+  WHERE json_extract(record_json, '$.mapId') = :mapId
+    AND (:dailySeed IS NULL OR json_extract(record_json, '$.dailySeed') = :dailySeed)
+  ORDER BY json_extract(record_json, '$.timeMs') ASC
+  LIMIT COALESCE(:limit, 50)
+"""
+
+"com.mike10010100.blueplate.listMaps" = """
+  SELECT uri, cid, did, record_json
+  FROM blueplate_maps
+  WHERE (:biome IS NULL OR json_extract(record_json, '$.biome') = :biome)
+  ORDER BY json_extract(record_json, '$.createdAt') DESC
+  LIMIT COALESCE(:limit, 40)
+"""
+
+"com.mike10010100.blueplate.listTribes" = """
+  SELECT uri, cid, did, record_json
+  FROM blueplate_tribes
+  ORDER BY json_extract(record_json, '$.createdAt') DESC
+  LIMIT COALESCE(:limit, 40)
+"""

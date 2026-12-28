@@ -43,6 +43,14 @@ import { VEHICLE_SPECS } from '../sim/vehicles';
 import type { GameWorld } from '../sim/world';
 import type { CommunityCustomMap } from '../storage/atprotoMaps';
 import type { LocalPbRecord, RouteLeaderboardEntry } from '../storage/atprotoRoutes';
+import {
+  type CommunityTribe,
+  getTribeEmblemGlyph,
+  normalizeTribeDraft,
+  TRIBE_EMBLEMS,
+  type TribeDraft,
+  type TribeEmblemId,
+} from '../storage/atprotoTribes';
 import type { DailyRouteChallenge } from '../storage/drandDaily';
 import { bindMapForgeCanvas } from './mapForge';
 import type { VgsChatEntry, VgsController } from './vgs';
@@ -89,11 +97,17 @@ export interface HudCallbacks {
   onHostAtprotoRoom: (opts: { visibility: LobbyVisibility; region: string }) => Promise<void>;
   onQuickPlay: (opts: { region: string }) => Promise<string>;
   onJoinAtprotoRoom: (lobbyUri: string) => Promise<void>;
+  onJoinLobbyEntry: (lobby: DiscoveredLobby) => Promise<void>;
+  onJoinDedicatedServer: (wsUrl: string) => Promise<void>;
   onCreateManualOffer: () => Promise<string>;
   onAcceptManualAnswer: (code: string) => Promise<void>;
   onJoinManualOffer: (code: string) => Promise<string>;
   onPostMatchToBluesky: () => Promise<void>;
   onLeaveMultiplayer: () => Promise<void>;
+  onEquipTribe: (draft: TribeDraft | null) => void;
+  onPublishTribe: (draft: TribeDraft) => Promise<string>;
+  onPostTribeScrim: (draft: TribeDraft, tribeUri: string | null) => Promise<void>;
+  onScanCommunityTribes: () => Promise<CommunityTribe[]>;
   onRetryTimeTrial: () => void;
   onPublishRoute: () => Promise<void>;
   onShareRouteBluesky: () => Promise<void>;
@@ -165,6 +179,8 @@ export class HudController {
   private mpInviteFeedback: string | null = null;
   private netStatus: NetStatusView = {
     role: 'idle',
+    isDedicated: false,
+    dedicatedUrl: null,
     roomId: '',
     lobbyUri: null,
     inviteUrl: null,
@@ -179,10 +195,26 @@ export class HudController {
     hostAnomalyReason: null,
     peers: [],
   };
+  private mpDedicatedUrlInput = 'ws://127.0.0.1:8787/ws';
   private dailyRoute: DailyRouteChallenge | null = null;
   private leaderboardEntries: RouteLeaderboardEntry[] = [];
   private leaderboardStatus = 'Press Refresh to scan SIM-verified ATProto runs + local PB';
   private lastTtFinishKey = '';
+
+  // Phase 6 Sovereign ATProto Tribes / Clans state
+  private activeTribe: TribeDraft | null = null;
+  private tribeDraft: TribeDraft = normalizeTribeDraft({
+    tag: 'DS',
+    name: 'Diamond Sword Vanguard',
+    motto: 'Shazbot! Fast routes & blue plates.',
+    primaryHex: '#38e8ff',
+    accentHex: '#ff365d',
+    emblem: 'disc',
+  });
+  private publishedTribeUri: string | null = null;
+  private tribeStatus =
+    'Equip a [TAG] locally or publish your sovereign Tribe to your ATProto PDS!';
+  private communityTribes: CommunityTribe[] = [];
 
   // Phase 5 Map Forge editor state
   private forgeData: ForgeMapData = createForgeTemplate('twin-bowls', 'alpine');
@@ -354,9 +386,36 @@ export class HudController {
   }
 
   setNetStatus(status: NetStatusView): void {
+    const prev = this.netStatus;
+    const structuralChanged =
+      prev.role !== status.role ||
+      prev.isDedicated !== status.isDedicated ||
+      prev.roomId !== status.roomId ||
+      prev.signalingState !== status.signalingState ||
+      prev.manualOfferCode !== status.manualOfferCode ||
+      prev.manualAnswerCode !== status.manualAnswerCode ||
+      prev.inviteUrl !== status.inviteUrl ||
+      prev.iceWarning !== status.iceWarning ||
+      prev.hostAnomalyFlagged !== status.hostAnomalyFlagged ||
+      prev.connectedPeerCount !== status.connectedPeerCount;
     this.netStatus = status;
     this.updateNetPill();
-    if (this.dialog.open && this.activeTab === 'multiplayer' && !this.capturingAction) {
+    if (
+      structuralChanged &&
+      this.dialog.open &&
+      this.activeTab === 'multiplayer' &&
+      !this.capturingAction
+    ) {
+      this.renderDialogBody();
+    }
+  }
+
+  setActiveTribe(tribe: TribeDraft | null): void {
+    this.activeTribe = tribe;
+    if (tribe) {
+      this.tribeDraft = normalizeTribeDraft(tribe);
+    }
+    if (this.dialog.open && this.activeTab === 'atproto' && !this.capturingAction) {
       this.renderDialogBody();
     }
   }
@@ -373,11 +432,14 @@ export class HudController {
       this.elNetPill.textContent = '⚠ HOST PHYSICS ANOMALY';
       return;
     }
-    const humans = st.connectedPeerCount + 1;
+    const totalP = st.connectedPeerCount + 1;
     const rttStr = st.averageRttMs > 0 ? ` · ${st.averageRttMs}ms` : '';
-    if (st.role === 'host') {
+    if (st.isDedicated) {
+      this.elNetPill.className = 'net-status-pill show guest';
+      this.elNetPill.textContent = `DEDICATED 16v16 · ${totalP}P${rttStr}`;
+    } else if (st.role === 'host') {
       this.elNetPill.className = 'net-status-pill show';
-      this.elNetPill.textContent = `HOST P2P · ${humans}P${rttStr}`;
+      this.elNetPill.textContent = `HOST P2P · ${totalP}P${rttStr}`;
     } else {
       this.elNetPill.className = 'net-status-pill show guest';
       this.elNetPill.textContent = `LIVE P2P · ${st.interpDelayMs}ms BUF${rttStr}`;
@@ -1730,9 +1792,10 @@ export class HudController {
 
     const modernKb = b.rmbAction === 'ski';
 
+    const teamSz = this.selection.botsPerTeam;
     const modeLabels: Record<GameModeId, string> = {
-      ctf: '5v5 CTF',
-      tdm: '5v5 TDM',
+      ctf: `${teamSz}v${teamSz} CTF`,
+      tdm: `${teamSz}v${teamSz} TDM`,
       rabbit: 'RABBIT FFA',
       arena: 'HONOR ARENA',
       timetrial: 'TIME TRIAL',
@@ -2197,7 +2260,7 @@ export class HudController {
           ? `<div class="mp-banner${st.hostAnomalyFlagged ? ' warn' : ''}">
                <div>
                  <div style="font-family:var(--font-mono);font-size:10.5px;color:${st.hostAnomalyFlagged ? 'var(--crimson)' : 'var(--emerald)'};font-weight:800;letter-spacing:0.1em">
-                   ${st.role === 'host' ? `HOSTING CASUAL P2P ROOM · ${escapeHtml(st.roomId || 'DIRECT')}` : `CONNECTED GUEST · ${escapeHtml(st.roomId || 'LIVE P2P')}`} · ${st.connectedPeerCount + 1} HUMAN(S)${st.averageRttMs > 0 ? ` · ${st.averageRttMs}ms RTT` : ''}
+                   ${st.isDedicated ? `DEDICATED 16v16 SERVER · ${st.connectedPeerCount + 1} PLAYERS` : st.role === 'host' ? `HOSTING CASUAL P2P ROOM · ${escapeHtml(st.roomId || 'DIRECT')}` : `CONNECTED GUEST · ${escapeHtml(st.roomId || 'LIVE P2P')}`}${st.isDedicated ? '' : ` · ${st.connectedPeerCount + 1} HUMAN(S)`}${st.averageRttMs > 0 ? ` · ${st.averageRttMs}ms RTT` : ''}
                  </div>
                  <div style="font-family:var(--font-mono);font-size:11.5px;margin-top:3px;color:var(--text-main)">${escapeHtml(st.signalingState)}</div>
                  ${st.iceWarning ? `<div style="font-family:var(--font-mono);font-size:10.5px;color:var(--amber);margin-top:3px">${escapeHtml(st.iceWarning)}</div>` : ''}
@@ -2267,7 +2330,7 @@ export class HudController {
                     .map(
                       (l, idx) => `
                     <div class="lb-row">
-                      <span><strong>@${escapeHtml(l.record.hostHandle.slice(0, 18))}</strong> · ${escapeHtml(l.record.mode.toUpperCase())} · ${escapeHtml(l.record.mapId)} (${l.record.playerCount}/${l.record.maxPlayers})</span>
+                      <span>${l.record.transport === 'dedicated-ws' ? '<span class="lb-sim-ok" style="margin-right:5px">16v16 DED</span>' : ''}<strong>@${escapeHtml(l.record.hostHandle.slice(0, 18))}</strong> · ${escapeHtml(l.record.mode.toUpperCase())} · ${escapeHtml(l.record.mapId)} (${l.record.playerCount}/${l.record.maxPlayers})</span>
                       <button type="button" class="btn primary" style="padding:3px 9px;font-size:10px" data-mp-join-idx="${idx}" data-focus-id="mp-join-${idx}">JOIN</button>
                     </div>`,
                     )
@@ -2278,12 +2341,18 @@ export class HudController {
         </section>
 
         <section class="card">
-          <h2>Direct WebRTC Code (Zero Login)</h2>
-          <p class="pack-desc" style="margin:0 0 8px">Play live 60 Hz P2P without a Bluesky account by swapping a compressed <code>SKM1:</code> / <code>SKMA1:</code> invite code.</p>
-
-          <div class="btn-row" style="margin-bottom:6px">
-            <button type="button" class="btn" data-mp-gen-offer data-focus-id="btn-mp-gen-offer">HOST: GENERATE SKM1: OFFER</button>
+          <h2>Dedicated 16v16 Server &amp; Direct P2P</h2>
+          <p class="pack-desc" style="margin:0 0 6px">Connect straight to any community 120 Hz Node Dedicated Server (<code>ws://</code> / <code>wss://</code>, zero NAT):</p>
+          <div class="btn-row" style="margin-bottom:10px">
+            <input type="text" id="bp-mp-ws-in" value="${escapeHtml(this.mpDedicatedUrlInput)}" placeholder="ws://127.0.0.1:8787/ws" style="flex:1;min-width:150px;background:rgba(3,10,20,0.85);color:var(--cyan);border:1px solid rgba(56,232,255,0.3);border-radius:6px;padding:6px 8px;font-family:var(--font-mono);font-size:11px" data-focus-id="input-mp-ws" />
+            <button type="button" class="btn primary" style="padding:6px 10px;font-size:11px" data-mp-join-ws data-focus-id="btn-mp-join-ws">CONNECT 16v16</button>
           </div>
+
+          <div style="border-top:1px solid rgba(255,255,255,0.1);padding-top:8px">
+            <p class="pack-desc" style="margin:0 0 6px">Or swap a zero-login <code>SKM1:</code> / <code>SKMA1:</code> direct WebRTC code:</p>
+            <div class="btn-row" style="margin-bottom:6px">
+              <button type="button" class="btn" style="padding:5px 9px;font-size:11px" data-mp-gen-offer data-focus-id="btn-mp-gen-offer">HOST: GENERATE SKM1: OFFER</button>
+            </div>
           ${
             st.manualOfferCode
               ? `<textarea class="mp-code-box" readonly id="bp-mp-offer-out">${escapeHtml(st.manualOfferCode)}</textarea>
@@ -2305,6 +2374,7 @@ export class HudController {
                 : ''
             }
           </div>
+          </div>
         </section>
       </div>
     `;
@@ -2313,6 +2383,8 @@ export class HudController {
   private renderAtprotoTab(): string {
     const activeMap = getMapById(this.selection.mapId);
     const dailyMap = this.dailyRoute ? getMapById(this.dailyRoute.mapId) : null;
+    const td = this.tribeDraft;
+    const activeGlyph = this.activeTribe ? getTribeEmblemGlyph(this.activeTribe.emblem) : '';
 
     return `
       ${
@@ -2371,9 +2443,64 @@ export class HudController {
                    <button type="button" class="btn primary" data-at-signin data-focus-id="btn-at-signin">Sign in with Bluesky</button>
                  </div>`
           }
-          <p class="pack-desc">Publish SIM-verified Time Trials (<code>com.mike10010100.blueplate.route</code>) and host live zero-server SkyMatch multiplayer rooms directly on your own PDS.</p>
+          <p class="pack-desc">Publish SIM-verified Time Trials (<code>blueplate.route</code>), custom maps (<code>blueplate.map</code>), and sovereign Clans (<code>blueplate.tribe</code>) on your own PDS.</p>
         </section>
       </div>
+
+      <section class="card" style="margin-top:10px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+          <h2 style="margin:0">ATProto Tribes &amp; Clans (com.mike10010100.blueplate.tribe)</h2>
+          ${
+            this.activeTribe
+              ? `<span class="lb-sim-ok" style="font-size:11px;padding:3px 8px">ACTIVE: ${activeGlyph} [${escapeHtml(this.activeTribe.tag)}] ${escapeHtml(this.activeTribe.name)}</span>`
+              : '<span class="pack-desc" style="margin:0">No [TAG] equipped</span>'
+          }
+        </div>
+        <div class="field-pair" style="grid-template-columns:110px 1fr 1.3fr">
+          <label class="field">
+            Tag [2-5]
+            <input type="text" id="bp-tribe-tag" value="${escapeHtml(td.tag)}" maxlength="5" data-focus-id="input-tribe-tag" />
+          </label>
+          <label class="field">
+            Tribe Name
+            <input type="text" id="bp-tribe-name" value="${escapeHtml(td.name)}" maxlength="48" data-focus-id="input-tribe-name" />
+          </label>
+          <label class="field">
+            Tribe Motto
+            <input type="text" id="bp-tribe-motto" value="${escapeHtml(td.motto)}" maxlength="120" data-focus-id="input-tribe-motto" />
+          </label>
+        </div>
+        <div class="btn-row" style="margin-bottom:8px;align-items:center">
+          ${TRIBE_EMBLEMS.map(
+            (em) =>
+              `<button type="button" class="btn${td.emblem === em.id ? ' selected' : ''}" style="padding:4px 8px;font-size:11px" data-tribe-emblem="${em.id}" data-focus-id="tribe-emblem-${em.id}">${em.glyph} ${em.label}</button>`,
+          ).join('')}
+        </div>
+        <div class="btn-row" style="margin-bottom:6px">
+          <button type="button" class="btn primary" style="padding:5px 10px;font-size:11px" data-tribe-equip data-focus-id="btn-tribe-equip">EQUIP [${escapeHtml(td.tag)}]</button>
+          ${this.activeTribe ? '<button type="button" class="btn" style="padding:5px 9px;font-size:11px" data-tribe-clear data-focus-id="btn-tribe-clear">CLEAR TAG</button>' : ''}
+          <button type="button" class="btn selected" style="padding:5px 10px;font-size:11px" data-tribe-publish data-focus-id="btn-tribe-publish">PUBLISH TO PDS</button>
+          <button type="button" class="btn" style="padding:5px 10px;font-size:11px" data-tribe-scrim data-focus-id="btn-tribe-scrim">POST SCRIM TO BLUESKY</button>
+          <button type="button" class="btn" style="padding:5px 10px;font-size:11px" data-tribe-scan data-focus-id="btn-tribe-scan">BROWSE TRIBES</button>
+        </div>
+        <p class="pack-desc" style="margin:0;color:var(--emerald)">${escapeHtml(this.tribeStatus)}</p>
+        ${
+          this.communityTribes.length > 0
+            ? `<div class="lb-table">
+                ${this.communityTribes
+                  .slice(0, 4)
+                  .map(
+                    (ct, idx) => `
+                  <div class="lb-row">
+                    <span><strong>${getTribeEmblemGlyph(ct.record.emblem)} [${escapeHtml(ct.record.tag)}] ${escapeHtml(ct.record.name)}</strong> · founder @${escapeHtml(ct.founderHandle.slice(0, 18))}</span>
+                    <button type="button" class="btn primary" style="padding:3px 8px;font-size:10px" data-tribe-rep-idx="${idx}">REP [${escapeHtml(ct.record.tag)}]</button>
+                  </div>`,
+                  )
+                  .join('')}
+               </div>`
+            : ''
+        }
+      </section>
     `;
   }
 
@@ -2387,9 +2514,10 @@ export class HudController {
         : null);
     const prevScrollTop = this.dialog.querySelector<HTMLElement>('.modal-shell')?.scrollTop ?? 0;
 
+    const teamSz = this.selection.botsPerTeam;
     const modeLabels: Record<GameModeId, string> = {
-      ctf: '5v5 CTF',
-      tdm: '5v5 TDM',
+      ctf: `${teamSz}v${teamSz} CTF`,
+      tdm: `${teamSz}v${teamSz} TDM`,
       rabbit: 'RABBIT FFA',
       arena: 'HONOR ARENA',
       timetrial: 'TIME TRIAL',
@@ -2801,15 +2929,133 @@ export class HudController {
         const idx = Number(btn.dataset.mpJoinIdx);
         const target = this.discoveredLobbies[idx];
         if (!target) return;
-        this.mpInviteFeedback = `Joining @${target.record.hostHandle} via WebRTC Jetstream...`;
+        this.mpInviteFeedback =
+          target.record.transport === 'dedicated-ws'
+            ? `Connecting to Dedicated 16v16 Server (${target.record.serverUrl ?? target.record.hostHandle})...`
+            : `Joining @${target.record.hostHandle} via WebRTC Jetstream...`;
         this.renderDialogBody(`mp-join-${idx}`);
         try {
-          await this.callbacks.onJoinAtprotoRoom(target.uri);
-          this.mpInviteFeedback = `Connected handshake to @${target.record.hostHandle}!`;
+          await this.callbacks.onJoinLobbyEntry(target);
+          this.mpInviteFeedback = `Connected to ${target.record.title || target.record.hostHandle}!`;
         } catch (err) {
           this.mpInviteFeedback = err instanceof Error ? err.message : 'Join failed';
         }
         this.renderDialogBody('tab-multiplayer');
+      });
+    });
+
+    this.dialog.querySelector<HTMLInputElement>('#bp-mp-ws-in')?.addEventListener('input', (e) => {
+      this.mpDedicatedUrlInput = (e.target as HTMLInputElement).value;
+    });
+
+    this.dialog.querySelector('[data-mp-join-ws]')?.addEventListener('click', async () => {
+      const inp = this.dialog.querySelector<HTMLInputElement>('#bp-mp-ws-in');
+      const wsUrl = (inp?.value ?? this.mpDedicatedUrlInput).trim();
+      this.mpDedicatedUrlInput = wsUrl;
+      if (!wsUrl) return;
+      this.mpInviteFeedback = `Connecting to Dedicated 16v16 Server (${wsUrl})...`;
+      this.renderDialogBody('btn-mp-join-ws');
+      try {
+        await this.callbacks.onJoinDedicatedServer(wsUrl);
+        this.mpInviteFeedback = `Connected to Dedicated 16v16 Server! Click DROP IN to ski.`;
+      } catch (err) {
+        this.mpInviteFeedback = err instanceof Error ? err.message : 'Dedicated connect failed';
+      }
+      this.renderDialogBody('btn-mp-join-ws');
+    });
+
+    // Phase 6: Sovereign ATProto Tribes / Clans handlers
+    const readTribeInputs = (): TribeDraft => {
+      const tag =
+        this.dialog.querySelector<HTMLInputElement>('#bp-tribe-tag')?.value ?? this.tribeDraft.tag;
+      const name =
+        this.dialog.querySelector<HTMLInputElement>('#bp-tribe-name')?.value ??
+        this.tribeDraft.name;
+      const motto =
+        this.dialog.querySelector<HTMLInputElement>('#bp-tribe-motto')?.value ??
+        this.tribeDraft.motto;
+      this.tribeDraft = normalizeTribeDraft({ ...this.tribeDraft, tag, name, motto });
+      return this.tribeDraft;
+    };
+
+    this.dialog.querySelectorAll<HTMLButtonElement>('[data-tribe-emblem]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        readTribeInputs();
+        this.tribeDraft.emblem = btn.dataset.tribeEmblem as TribeEmblemId;
+        this.renderDialogBody(`tribe-emblem-${this.tribeDraft.emblem}`);
+      });
+    });
+
+    this.dialog.querySelector('[data-tribe-equip]')?.addEventListener('click', () => {
+      const clean = readTribeInputs();
+      this.activeTribe = clean;
+      this.callbacks.onEquipTribe(clean);
+      this.tribeStatus = `Equipped [${clean.tag}] ${clean.name} — live on your callsign!`;
+      this.renderDialogBody('btn-tribe-equip');
+    });
+
+    this.dialog.querySelector('[data-tribe-clear]')?.addEventListener('click', () => {
+      this.activeTribe = null;
+      this.callbacks.onEquipTribe(null);
+      this.tribeStatus = 'Cleared active Tribe tag.';
+      this.renderDialogBody('btn-tribe-equip');
+    });
+
+    this.dialog.querySelector('[data-tribe-publish]')?.addEventListener('click', async () => {
+      const clean = readTribeInputs();
+      this.tribeStatus = `Publishing [${clean.tag}] ${clean.name} to your ATProto PDS...`;
+      this.renderDialogBody('btn-tribe-publish');
+      try {
+        const uri = await this.callbacks.onPublishTribe(clean);
+        this.publishedTribeUri = uri;
+        this.activeTribe = clean;
+        this.tribeStatus = `Published sovereign Tribe to PDS! (${uri.slice(0, 36)}...)`;
+      } catch (err) {
+        this.tribeStatus = err instanceof Error ? err.message : 'Tribe PDS publish failed';
+      }
+      this.renderDialogBody('btn-tribe-publish');
+    });
+
+    this.dialog.querySelector('[data-tribe-scrim]')?.addEventListener('click', async () => {
+      const clean = readTribeInputs();
+      this.tribeStatus = 'Posting Tribe scrimmage challenge on Bluesky...';
+      this.renderDialogBody('btn-tribe-scrim');
+      try {
+        await this.callbacks.onPostTribeScrim(clean, this.publishedTribeUri);
+        this.tribeStatus = `Posted [${clean.tag}] scrimmage challenge to Bluesky!`;
+      } catch (err) {
+        this.tribeStatus = err instanceof Error ? err.message : 'Bluesky scrim post failed';
+      }
+      this.renderDialogBody('btn-tribe-scrim');
+    });
+
+    this.dialog.querySelector('[data-tribe-scan]')?.addEventListener('click', async () => {
+      this.tribeStatus = 'Scanning Bluesky Relay for community BLUEPLATE Tribes...';
+      this.renderDialogBody('btn-tribe-scan');
+      try {
+        const list = await this.callbacks.onScanCommunityTribes();
+        this.communityTribes = list;
+        this.tribeStatus =
+          list.length > 0
+            ? `Found ${list.length} community Tribe(s) on ATProto!`
+            : 'No community Tribes found on Relay yet — publish the first one!';
+      } catch (err) {
+        this.tribeStatus = err instanceof Error ? err.message : 'Tribe scan failed';
+      }
+      this.renderDialogBody('btn-tribe-scan');
+    });
+
+    this.dialog.querySelectorAll<HTMLButtonElement>('[data-tribe-rep-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.tribeRepIdx);
+        const ct = this.communityTribes[idx];
+        if (!ct) return;
+        this.tribeDraft = normalizeTribeDraft(ct.record);
+        this.activeTribe = this.tribeDraft;
+        this.publishedTribeUri = ct.uri;
+        this.callbacks.onEquipTribe(this.tribeDraft);
+        this.tribeStatus = `Now repping [${ct.record.tag}] ${ct.record.name}!`;
+        this.renderDialogBody('btn-tribe-equip');
       });
     });
 

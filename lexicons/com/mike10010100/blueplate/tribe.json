@@ -1,0 +1,56 @@
+{
+  "lexicon": 1,
+  "id": "com.mike10010100.blueplate.tribe",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Sovereign ATProto Tribe / Clan roster, emblem, and tag owned by the founder's PDS.",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": ["tag", "name", "primaryHex", "accentHex", "emblem", "createdAt"],
+        "properties": {
+          "tag": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 5,
+            "description": "Short uppercase clan tag displayed as [TAG] in-game."
+          },
+          "name": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 48
+          },
+          "motto": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "primaryHex": {
+            "type": "string",
+            "maxLength": 16
+          },
+          "accentHex": {
+            "type": "string",
+            "maxLength": 16
+          },
+          "emblem": {
+            "type": "string",
+            "knownValues": ["spire", "wings", "disc", "shield", "bolt", "crown"]
+          },
+          "members": {
+            "type": "array",
+            "maxLength": 32,
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            }
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime"
+          }
+        }
+      }
+    }
+  }
+}

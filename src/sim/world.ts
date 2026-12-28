@@ -46,6 +46,8 @@ export interface WorldConfig {
   humanWeapons?: [WeaponId, WeaponId];
   inheritanceOverride?: number;
   basePlayEnabled?: boolean;
+  /** Headless 16v16 dedicated server mode: spawns pure balanced bot rosters with no local human slot. */
+  headlessDedicated?: boolean;
 }
 
 const BOT_NAMES: Record<TeamId, string[]> = {
@@ -100,7 +102,11 @@ export class GameWorld {
       humanWeapons: config.humanWeapons,
       inheritanceOverride: config.inheritanceOverride,
       basePlayEnabled: config.basePlayEnabled ?? (config.mode === 'ctf' || config.mode === 'tdm'),
+      headlessDedicated: config.headlessDedicated ?? false,
     };
+    if (this.config.headlessDedicated) {
+      this.localHumanId = -1;
+    }
     this.rng = new DetRng(this.config.seed);
     this.scoreLimit =
       this.config.mode === 'ctf'
@@ -162,21 +168,23 @@ export class GameWorld {
           ? ['spinfusor', 'bolt_launcher']
           : ['light_spinfusor', 'bolt_launcher'];
 
-    // Human player is always ID 1 on Team 0 (Diamond Sword)
-    const human = this.createPlayer({
-      handle: this.config.humanHandle,
-      team: 0,
-      isHuman: true,
-      armorClass: this.config.humanClass,
-      pack: this.config.humanPack,
-      weapons:
-        this.config.mode === 'arena'
-          ? honorWeapons(this.config.humanClass)
-          : this.config.humanWeapons,
-      botRole: 'capper',
-      spawnIdx: 0,
-    });
-    this.players.push(human);
+    // Local human player is ID 1 on Team 0 unless running as a headless dedicated 16v16 server!
+    if (!this.config.headlessDedicated) {
+      const human = this.createPlayer({
+        handle: this.config.humanHandle,
+        team: 0,
+        isHuman: true,
+        armorClass: this.config.humanClass,
+        pack: this.config.humanPack,
+        weapons:
+          this.config.mode === 'arena'
+            ? honorWeapons(this.config.humanClass)
+            : this.config.humanWeapons,
+        botRole: 'capper',
+        spawnIdx: 0,
+      });
+      this.players.push(human);
+    }
 
     if (this.config.mode === 'timetrial') {
       // Solo Flag-Route Time Trial: pure player + Enemy Flag -> Home Stand!
@@ -201,8 +209,9 @@ export class GameWorld {
     }
 
     if (this.config.mode === 'rabbit') {
-      // 8-player Free-For-All Rabbit (human + 7 agile hunting bots on Team 1 so enemies always read red!)
-      for (let i = 0; i < 7; i++) {
+      // 8-player Free-For-All Rabbit (human + 7 agile hunting bots, or 8 bots on dedicated)
+      const rabbitBots = this.config.headlessDedicated ? 8 : 7;
+      for (let i = 0; i < rabbitBots; i++) {
         const cls: ArmorClassId = i % 3 === 0 ? 'medium' : 'light';
         this.players.push(
           this.createPlayer({
@@ -219,14 +228,17 @@ export class GameWorld {
       return;
     }
 
-    // Spawn balanced bot teams (3v3 for Honor Arena, configurable botsPerTeam for CTF/TDM)
-    const count = this.config.mode === 'arena' ? 3 : clamp(this.config.botsPerTeam, 1, 8);
-    for (let i = 1; i < count; i++) {
+    // Spawn balanced bot teams (3v3 for Honor Arena, up to 16v16 = 32 players for CTF/TDM!)
+    const count = this.config.mode === 'arena' ? 3 : clamp(this.config.botsPerTeam, 1, 16);
+    const dsStart = this.config.headlessDedicated ? 0 : 1;
+    for (let i = dsStart; i < count; i++) {
       const role = ROLE_ROTATION[i % ROLE_ROTATION.length];
       const cls: ArmorClassId = this.config.mode === 'arena' ? 'light' : ROLE_CLASS[role];
+      const baseName = BOT_NAMES[0][i % BOT_NAMES[0].length];
+      const suffix = i >= BOT_NAMES[0].length ? ` ${Math.floor(i / BOT_NAMES[0].length) + 1}` : '';
       this.players.push(
         this.createPlayer({
-          handle: `[BOT] ${BOT_NAMES[0][(i - 1) % BOT_NAMES[0].length]}`,
+          handle: `[BOT] ${baseName}${suffix}`,
           team: 0,
           isHuman: false,
           armorClass: cls,
@@ -239,9 +251,11 @@ export class GameWorld {
     for (let i = 0; i < count; i++) {
       const role = ROLE_ROTATION[i % ROLE_ROTATION.length];
       const cls: ArmorClassId = this.config.mode === 'arena' ? 'light' : ROLE_CLASS[role];
+      const baseName = BOT_NAMES[1][i % BOT_NAMES[1].length];
+      const suffix = i >= BOT_NAMES[1].length ? ` ${Math.floor(i / BOT_NAMES[1].length) + 1}` : '';
       this.players.push(
         this.createPlayer({
-          handle: `[BOT] ${BOT_NAMES[1][i % BOT_NAMES[1].length]}`,
+          handle: `[BOT] ${baseName}${suffix}`,
           team: 1,
           isHuman: false,
           armorClass: cls,

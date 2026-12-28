@@ -31,6 +31,7 @@ const WEAPON_IDS: readonly WeaponId[] = [
 export interface NetInputFrame extends QuantizedInputFrame {
   tick: number; // Monotonic client input sequence number (named `tick` to plug straight into skymatch RedundantInputFilter!)
   throwFlag: boolean;
+  interact?: boolean;
 }
 
 export interface DecodedInputBundle {
@@ -118,6 +119,9 @@ export type BlueplateControlMessage =
       yourPlayerId: number;
       hostPlayerId: number;
       players: PlayerMetaEntry[];
+      botsPerTeam?: number;
+      basePlayEnabled?: boolean;
+      dedicated?: boolean;
     }
   | {
       kind: 'roster_sync';
@@ -147,6 +151,25 @@ export type BlueplateControlMessage =
       mode: GameModeId;
       seed: number;
       players: PlayerMetaEntry[];
+      basePlayEnabled?: boolean;
+    }
+  | {
+      kind: 'ws_hello';
+      handle: string;
+      did?: string;
+      tribeTag?: string;
+      armorClass?: ArmorClassId;
+      pack?: PackId;
+      weapons?: [WeaponId, WeaponId];
+    }
+  | {
+      kind: 'ping';
+      t: number;
+    }
+  | {
+      kind: 'pong';
+      t: number;
+      serverTimeMs: number;
     };
 
 function clampInt16(v: number): number {
@@ -163,6 +186,7 @@ export function makeNetInputFrame(seq: number, inp: PlayerInput): NetInputFrame 
     pitchQ: q.pitchQ,
     bits: q.bits,
     throwFlag: inp.throwFlag,
+    interact: Boolean(inp.interact),
   };
 }
 
@@ -181,6 +205,7 @@ export function netInputFrameToPlayerInput(f: NetInputFrame): PlayerInput {
     packActivate: (f.bits & 64) !== 0,
     weaponSlot: (f.bits & 128) !== 0 ? 1 : 0,
     throwFlag: f.throwFlag,
+    interact: Boolean(f.interact),
   };
 }
 
@@ -202,7 +227,7 @@ export function encodeC2HInputBundle(frames: readonly NetInputFrame[]): ArrayBuf
     view.setInt8(off + 4, Math.max(-127, Math.min(127, f.fwd)));
     view.setInt8(off + 5, Math.max(-127, Math.min(127, f.right)));
     view.setUint8(off + 6, f.bits & 0xff);
-    view.setUint8(off + 7, f.throwFlag ? 1 : 0);
+    view.setUint8(off + 7, (f.throwFlag ? 1 : 0) | (f.interact ? 2 : 0));
     view.setInt16(off + 8, clampInt16(f.yawQ), true);
     view.setInt16(off + 10, clampInt16(f.pitchQ), true);
     off += 12;
@@ -224,11 +249,13 @@ export function decodeC2HInputBundle(buffer: ArrayBuffer): DecodedInputBundle | 
     const fwd = view.getInt8(off + 4);
     const right = view.getInt8(off + 5);
     const bits = view.getUint8(off + 6);
-    const throwFlag = (view.getUint8(off + 7) & 1) !== 0;
+    const extraBits = view.getUint8(off + 7);
+    const throwFlag = (extraBits & 1) !== 0;
+    const interact = (extraBits & 2) !== 0;
     const yawQ = view.getInt16(off + 8, true);
     const pitchQ = view.getInt16(off + 10, true);
     off += 12;
-    frames.push({ tick, fwd, right, bits, throwFlag, yawQ, pitchQ });
+    frames.push({ tick, fwd, right, bits, throwFlag, interact, yawQ, pitchQ });
   }
   return { frames };
 }

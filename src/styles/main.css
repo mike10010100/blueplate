@@ -697,7 +697,7 @@ body {
 
 .killfeed {
   position: fixed;
-  top: 150px;
+  top: 176px;
   right: 16px;
   display: flex;
   flex-direction: column;

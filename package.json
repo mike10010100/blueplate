@@ -1,32 +1,36 @@
 {
   "name": "blueplate",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "BLUEPLATE — Browser-based 3D FPS-Z skiing & jetpack shooter (Tribes: Ascend / Tribes 2 / Legions: Overdrive spiritual successor) backed by ATProto and SkyMatch.",
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 5173",
+    "server": "tsx server/index.ts",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 0.0.0.0 --port 4173",
     "typecheck": "tsc --noEmit",
-    "lint": "biome check src tests scripts",
-    "format": "biome format --write src tests scripts",
-    "format:check": "biome format src tests scripts",
+    "lint": "biome check src server tests scripts",
+    "format": "biome format --write src server tests scripts",
+    "format:check": "biome format src server tests scripts",
     "test": "vitest run tests",
     "verify:sim": "tsx scripts/verify-sim.ts",
     "verify:browser": "tsx scripts/verify-browser.ts",
     "verify:p2p": "tsx scripts/verify-p2p.ts",
+    "verify:dedicated": "tsx scripts/verify-dedicated.ts",
     "check": "npm run typecheck && npm run lint && npm run test && npm run verify:sim && npm run build"
   },
   "dependencies": {
     "@atproto/oauth-client-browser": "^0.6.2",
     "@mike10010100/skymatch": "file:../skymatch",
-    "three": "^0.172.0"
+    "three": "^0.172.0",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.12",
     "@types/node": "^26.6.12",
     "@types/three": "^0.172.0",
+    "@types/ws": "^8.18.2",
     "playwright-core": "^1.50.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",

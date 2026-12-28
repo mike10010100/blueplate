@@ -39,6 +39,15 @@ import {
   type RouteLeaderboardEntry,
   saveLocalPb,
 } from './storage/atprotoRoutes';
+import {
+  fetchCommunityTribes,
+  formatTribeCallsign,
+  loadActiveTribeLocal,
+  postTribeScrimChallengeToBluesky,
+  publishTribeToPds,
+  saveActiveTribeLocal,
+  type TribeDraft,
+} from './storage/atprotoTribes';
 import { type DailyRouteChallenge, fetchDrandDailyRoute } from './storage/drandDaily';
 import { decodeGhostBP1, sampleGhostAtTime } from './storage/ghostCodec';
 import { HudController, type MenuSelection, type TimeTrialHudSnapshot } from './ui/hud';
@@ -66,8 +75,13 @@ let currentSelection: MenuSelection = {
   basePlayEnabled: true,
 };
 
+let activeTribe: TribeDraft | null = loadActiveTribeLocal();
+function getLocalCallsign(): string {
+  return formatTribeCallsign(atproto.getIdentity()?.handle ?? 'YOU', activeTribe);
+}
+
 let currentMap: MapDefinition = getMapById(currentSelection.mapId);
-let world = createWorldFromSelection(currentSelection, currentMap, 'YOU', 20261227);
+let world = createWorldFromSelection(currentSelection, currentMap, getLocalCallsign(), 20261227);
 const renderer = new BlueplateRenderer(canvas, currentMap);
 let nextVgsId = 1;
 
@@ -118,19 +132,33 @@ const net = new BlueplateNetSession(atproto, {
       currentMap = map;
       renderer.loadMap(map);
     }
+    const targetBotsPerTeam =
+      cfg.botsPerTeam ??
+      (cfg.players.length > 10 ? Math.min(16, Math.ceil(cfg.players.length / 2)) : 5);
     currentSelection = {
       ...currentSelection,
       mapId: cfg.mapId,
       mode: cfg.mode,
+      botsPerTeam: targetBotsPerTeam,
+      basePlayEnabled: cfg.basePlayEnabled ?? currentSelection.basePlayEnabled,
     };
-    world = createWorldFromSelection(
-      currentSelection,
+    world = new GameWorld(
+      {
+        mode: cfg.mode,
+        botsPerTeam: targetBotsPerTeam,
+        botDifficulty: currentSelection.botDifficulty,
+        seed: cfg.seed,
+        humanHandle: getLocalCallsign(),
+        humanClass: currentSelection.armorClass,
+        humanPack: currentSelection.pack,
+        humanWeapons: currentSelection.weapons,
+        basePlayEnabled: currentSelection.basePlayEnabled,
+        headlessDedicated: Boolean(cfg.dedicated),
+      },
       currentMap,
-      atproto.getIdentity()?.handle ?? 'GUEST',
-      cfg.seed,
     );
     world.localHumanId = cfg.yourPlayerId;
-    // Align player slots & handles to exact Host roster
+    // Align player slots & handles to exact Host / Dedicated 16v16 roster
     for (const meta of cfg.players) {
       const existing = world.getPlayerById(meta.id);
       if (existing) {
@@ -142,8 +170,10 @@ const net = new BlueplateNetSession(atproto, {
       }
     }
     const localPl = world.getHuman();
-    input.resetAutoSki();
-    input.setLookAngles(localPl.yaw, localPl.pitch);
+    if (localPl) {
+      input.resetAutoSki();
+      input.setLookAngles(localPl.yaw, localPl.pitch);
+    }
     timeTrial = null;
     renderer.syncGhost(null);
     hud.syncSelection(currentSelection);
@@ -206,7 +236,7 @@ function startFreshMatch(opts?: {
     currentMap = map;
     renderer.loadMap(map, Boolean(opts?.forceReloadMap || map.id === 'custom'));
   }
-  const handle = atproto.getIdentity()?.handle ?? 'YOU';
+  const handle = getLocalCallsign();
   const seed = opts?.seed ?? 20261227;
   world = createWorldFromSelection(currentSelection, currentMap, handle, seed);
   const h = world.getHuman();
@@ -463,6 +493,50 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
   onJoinAtprotoRoom: async (lobbyUri) => {
     await net.joinAtprotoRoom(lobbyUri);
   },
+  onJoinLobbyEntry: async (lobby) => {
+    if (lobby.record.transport === 'dedicated-ws' && lobby.record.serverUrl) {
+      await net.joinDedicatedServer(lobby.record.serverUrl, {
+        handle: atproto.getIdentity()?.handle ?? 'Pilot',
+        tribeTag: activeTribe?.tag,
+        armorClass: currentSelection.armorClass,
+        pack: currentSelection.pack,
+        weapons: currentSelection.weapons,
+      });
+      return;
+    }
+    await net.joinAtprotoRoom(lobby.uri);
+  },
+  onJoinDedicatedServer: async (wsUrl) => {
+    await net.joinDedicatedServer(wsUrl, {
+      handle: atproto.getIdentity()?.handle ?? 'Pilot',
+      tribeTag: activeTribe?.tag,
+      armorClass: currentSelection.armorClass,
+      pack: currentSelection.pack,
+      weapons: currentSelection.weapons,
+    });
+  },
+  onEquipTribe: (draft) => {
+    activeTribe = draft;
+    saveActiveTribeLocal(draft);
+    world.getHuman().handle = getLocalCallsign();
+  },
+  onPublishTribe: async (draft) => {
+    const res = await publishTribeToPds(atproto, draft);
+    activeTribe = draft;
+    world.getHuman().handle = getLocalCallsign();
+    return res.uri;
+  },
+  onPostTribeScrim: async (draft, tribeUri) => {
+    await postTribeScrimChallengeToBluesky(atproto, {
+      tribe: draft,
+      tribeUri,
+      inviteUrl: net.getStatus().inviteUrl,
+      mapName: currentMap.name,
+    });
+  },
+  onScanCommunityTribes: async () => {
+    return fetchCommunityTribes();
+  },
   onCreateManualOffer: async () => {
     if (currentSelection.mode === 'timetrial') {
       currentSelection.mode = 'ctf';
@@ -659,11 +733,15 @@ function extractMatchUriFromHash(hash: string): string | null {
 
 const pendingMatchUri = extractMatchUriFromHash(window.location.hash);
 
+if (activeTribe) {
+  hud.setActiveTribe(activeTribe);
+}
+
 // Initialize ATProto OAuth session + drand Daily Route + #ghost / #match deep-links
 void atproto.init().then((identity) => {
   if (identity) {
     hud.setAtprotoHandle(identity.handle);
-    world.getHuman().handle = `@${identity.handle}`;
+    world.getHuman().handle = formatTribeCallsign(`@${identity.handle}`, activeTribe);
     if (pendingMatchUri) {
       void net.joinAtprotoRoom(pendingMatchUri).catch(() => {});
     }
@@ -717,6 +795,7 @@ declare global {
         energy: number;
         playerCount: number;
         humanId: number;
+        humanHandle: string;
         pos: { x: number; y: number; z: number };
         projectileCount: number;
         bluePlates: number;
@@ -747,6 +826,7 @@ declare global {
         createManualOffer: () => Promise<string>;
         acceptManualAnswer: (code: string) => Promise<void>;
         joinManualOffer: (code: string) => Promise<string>;
+        joinDedicated: (wsUrl: string) => Promise<void>;
         leave: () => Promise<void>;
         getStatus: () => NetStatusView;
         getPlayerPos: (playerId: number) => { x: number; y: number; z: number } | null;
@@ -768,6 +848,7 @@ window.__BLUEPLATE__ = {
       energy: Math.round(h.energy),
       playerCount: world.players.length,
       humanId: h.id,
+      humanHandle: h.handle,
       pos: { x: h.pos.x, y: h.pos.y, z: h.pos.z },
       projectileCount: world.projectiles.length,
       bluePlates: h.bluePlates,
@@ -859,6 +940,14 @@ window.__BLUEPLATE__ = {
     createManualOffer: () => net.createManualOffer(currentSelection.mode, currentSelection.mapId),
     acceptManualAnswer: (code: string) => net.acceptManualAnswer(code),
     joinManualOffer: (code: string) => net.joinManualOffer(code),
+    joinDedicated: (wsUrl: string) =>
+      net.joinDedicatedServer(wsUrl, {
+        handle: atproto.getIdentity()?.handle ?? 'Pilot',
+        tribeTag: activeTribe?.tag,
+        armorClass: currentSelection.armorClass,
+        pack: currentSelection.pack,
+        weapons: currentSelection.weapons,
+      }),
     leave: () => net.leave(),
     getStatus: () => net.getStatus(),
     getPlayerPos: (playerId: number) => {
