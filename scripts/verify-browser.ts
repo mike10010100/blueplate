@@ -80,9 +80,9 @@ async function waitFrames(page: Page, count = 2): Promise<void> {
 
 async function tapVirtualButton(page: Page, buttonIndex: number): Promise<void> {
   await setVirtualDualSense(page, [0, 0, 0, 0], [buttonIndex]);
-  await waitFrames(page, 2);
+  await waitFrames(page, 1);
   await setVirtualDualSense(page, [0, 0, 0, 0], []);
-  await waitFrames(page, 2);
+  await waitFrames(page, 1);
 }
 
 async function main(): Promise<void> {
@@ -138,14 +138,86 @@ async function main(): Promise<void> {
       await page.goto(url, { waitUntil: 'domcontentloaded' });
       await page.waitForSelector('dialog#blueplate-menu[open]', { timeout: 10_000 });
 
-      // ==================== SCENE 1: CONTROLLER-ONLY MENU NAV & FOCUS PRESERVATION ====================
+      // ==================== SCENE 1: CONTROLLER-ONLY MENU NAV, EDIT MODE & SNAP-BACK GUARD ====================
       await setVirtualDualSense(page, [0, 0, 0, 0], []);
       await page.waitForTimeout(150);
+
+      const activeFid = () =>
+        page.evaluate(`document.activeElement?.getAttribute('data-focus-id') ?? null`);
+
+      // 1A. Verify predictable row-by-row D-Pad navigation on PLAY & LOADOUT (never skips rows or drops focus!)
+      await tapVirtualButton(page, 13); // DOWN from PLAY -> active tab (tab-play)
+      if ((await activeFid()) !== 'tab-play') {
+        throw new Error(
+          `Expected DOWN from PLAY to hit tab-play, got ${String(await activeFid())}`,
+        );
+      }
+      await tapVirtualButton(page, 13); // DOWN -> map-katabatic-spire
+      if ((await activeFid()) !== 'map-katabatic-spire') {
+        throw new Error(`Expected map-katabatic-spire, got ${String(await activeFid())}`);
+      }
+      await tapVirtualButton(page, 15); // RIGHT -> map-sunburst-canyon
+      if ((await activeFid()) !== 'map-sunburst-canyon') {
+        throw new Error(`Expected map-sunburst-canyon, got ${String(await activeFid())}`);
+      }
+      // Verify Left-Stick movement works cleanly and settles on map-katabatic-spire
+      await setVirtualDualSense(page, [-0.9, 0, 0, 0], []);
+      await waitFrames(page, 2); // moves back to map-katabatic-spire
+      await setVirtualDualSense(page, [0, 0, 0, 0], []);
+      await waitFrames(page, 1);
+      if ((await activeFid()) !== 'map-katabatic-spire') {
+        throw new Error(`Left-Stick left failed! Focus=${String(await activeFid())}`);
+      }
+      // Verify DOWN down column 2 NEVER skips single-column map-crucible-bowl
+      await tapVirtualButton(page, 15); // RIGHT -> map-sunburst-canyon
+      await tapVirtualButton(page, 13); // DOWN -> map-raindance-basin
+      await tapVirtualButton(page, 13); // DOWN -> map-crucible-bowl
+      if ((await activeFid()) !== 'map-crucible-bowl') {
+        throw new Error(
+          `Expected row-aware DOWN from Raindance to hit map-crucible-bowl, got ${String(await activeFid())}`,
+        );
+      }
+
+      // 1B. Verify <select> DOES NOT hijack Left/Right until pressing Confirm (✕) to enter Edit Mode!
+      await page.focus('[data-focus-id="select-wep-0"]');
+      const wep0Before = await page.locator('[data-focus-id="select-wep-0"]').inputValue();
+      await tapVirtualButton(page, 15); // RIGHT -> moves to select-wep-1 WITHOUT changing select-wep-0!
+      const wep0After = await page.locator('[data-focus-id="select-wep-0"]').inputValue();
+      if ((await activeFid()) !== 'select-wep-1' || wep0After !== wep0Before) {
+        throw new Error(
+          `D-Pad Right on <select> should move to select-wep-1 without mutating value! focus=${String(await activeFid())}, before=${wep0Before}, after=${wep0After}`,
+        );
+      }
+      // Enter Edit Mode with ✕, step option with RIGHT, cancel with ○ -> reverts value AND keeps menu open!
+      const wep1Orig = await page.locator('[data-focus-id="select-wep-1"]').inputValue();
+      await tapVirtualButton(page, 0); // ✕ enters cyan Edit Mode
+      const editingClassCount = await page
+        .locator('.gp-editing[data-focus-id="select-wep-1"]')
+        .count();
+      if (editingClassCount !== 1) {
+        throw new Error('Expected ✕ on <select> to enter Edit Mode (.gp-editing)');
+      }
+      await tapVirtualButton(page, 15); // RIGHT steps option inside Edit Mode
+      const wep1Stepped = await page.locator('[data-focus-id="select-wep-1"]').inputValue();
+      if (wep1Stepped === wep1Orig) {
+        throw new Error('Expected RIGHT inside Edit Mode to change <select> value');
+      }
+      await tapVirtualButton(page, 1); // ○ cancels Edit Mode & reverts without closing dialog!
+      const wep1Reverted = await page.locator('[data-focus-id="select-wep-1"]').inputValue();
+      const stillOpen = await page.locator('dialog#blueplate-menu[open]').count();
+      if (wep1Reverted !== wep1Orig || stillOpen !== 1 || (await activeFid()) !== 'select-wep-1') {
+        throw new Error(
+          `Cancel Edit Mode failed: val=${wep1Reverted} (orig ${wep1Orig}), open=${stillOpen}, focus=${String(await activeFid())}`,
+        );
+      }
 
       // Press R1 (button 5) to cycle PLAY & LOADOUT -> MULTIPLAYER tab!
       await tapVirtualButton(page, 5);
       await page.waitForSelector('[data-focus-id="btn-mp-quickplay"]', { timeout: 5000 });
       await page.waitForSelector('[data-focus-id="btn-skymatch-scan"]', { timeout: 5000 });
+      if ((await activeFid()) !== 'tab-multiplayer') {
+        throw new Error(`R1 tab cycle dropped focus: ${String(await activeFid())}`);
+      }
       if (shotDir) {
         await page.screenshot({ path: path.join(shotDir, 'playtest-multiplayer.png') });
       }
@@ -162,16 +234,26 @@ async function main(): Promise<void> {
       await tapVirtualButton(page, 5);
       await page.waitForSelector('button[data-demo-cue="spinfusor"]', { timeout: 5000 });
       await page.waitForSelector('.gp-diagram-svg', { timeout: 5000 });
+
+      // Verify DOWN from gp-reset hits slider-lookSensitivity (never skips!), and Edit Mode slides IN-PLACE!
+      await page.focus('[data-focus-id="gp-reset"]');
+      await tapVirtualButton(page, 13); // DOWN -> slider-lookSensitivity
+      if ((await activeFid()) !== 'slider-lookSensitivity') {
+        throw new Error(
+          `Expected DOWN from gp-reset to hit slider-lookSensitivity, got ${String(await activeFid())}`,
+        );
+      }
+      await tapVirtualButton(page, 0); // ✕ enters Edit Mode on slider
+      await tapVirtualButton(page, 15); // RIGHT bumps sensitivity in-place without DOM rebuild!
       if (shotDir) {
         await page.screenshot({ path: path.join(shotDir, 'playtest-controller.png') });
       }
+      await tapVirtualButton(page, 1); // ○ cancels & restores default sensitivity
 
       // Click Aim Assist toggle via button click / controller and VERIFY focus stays locked on it!
       await page.focus('[data-focus-id="toggle-aimAssist"]');
       await tapVirtualButton(page, 0); // Press ✕ to toggle Aim Assist OFF
-      const focusAfterToggle1 = await page.evaluate(
-        `document.activeElement?.getAttribute('data-focus-id') ?? null`,
-      );
+      const focusAfterToggle1 = await activeFid();
       if (focusAfterToggle1 !== 'toggle-aimAssist') {
         throw new Error(
           `Controller menu lost focus after toggling Aim Assist! activeElement=${String(focusAfterToggle1)}`,
@@ -188,9 +270,7 @@ async function main(): Promise<void> {
       // Toggle Heavy -> Light via controller focus and confirm focus NEVER drops
       await page.focus('[data-focus-id="class-heavy"]');
       await tapVirtualButton(page, 0);
-      const focusHeavy = await page.evaluate(
-        `document.activeElement?.getAttribute('data-focus-id') ?? null`,
-      );
+      const focusHeavy = await activeFid();
       if (focusHeavy !== 'class-heavy') {
         throw new Error(`Focus dropped after clicking Heavy: ${String(focusHeavy)}`);
       }

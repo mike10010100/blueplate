@@ -1366,11 +1366,27 @@ dialog::backdrop {
   accent-color: var(--cyan);
 }
 
+.modal-shell button,
+.modal-shell select,
+.modal-shell input,
+.modal-shell textarea {
+  scroll-margin-top: 24px;
+  scroll-margin-bottom: 58px;
+}
+
 body.gamepad-nav-active :focus-visible,
 body.gamepad-nav-active :focus {
   outline: 3px solid var(--amber);
   outline-offset: 2px;
   box-shadow: 0 0 18px rgba(255, 184, 77, 0.55);
+}
+
+body.gamepad-nav-active .gp-editing,
+body.gamepad-nav-active .gp-editing:focus {
+  outline: 3px solid var(--cyan);
+  outline-offset: 3px;
+  box-shadow: 0 0 24px rgba(56, 232, 255, 0.85);
+  background: rgba(56, 232, 255, 0.16);
 }
 
 .gamepad-hint-bar {
@@ -1396,6 +1412,11 @@ body.gamepad-nav-active :focus {
 
 .gamepad-hint-bar.hidden {
   display: none;
+}
+
+body.gamepad-editing-control .gamepad-hint-bar {
+  border-color: rgba(56, 232, 255, 0.85);
+  box-shadow: 0 0 20px rgba(56, 232, 255, 0.35);
 }
 
 .gamepad-hint-bar kbd {

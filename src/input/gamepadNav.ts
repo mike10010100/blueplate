@@ -24,12 +24,31 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-const REPEAT_INITIAL_MS = 320;
-const REPEAT_RATE_MS = 110;
+const REPEAT_INITIAL_MS = 360;
+const REPEAT_RATE_MS = 140;
+const STICK_ENGAGE = 0.62;
+const STICK_RELEASE = 0.28;
+const STICK_SNAPBACK_LOCKOUT_MS = 190;
+const POINTER_EXIT_PX = 28;
 
 function isPadBtn(pad: Gamepad, idx: number): boolean {
   const b = pad.buttons[idx];
   return Boolean(b && (b.pressed || b.value > 0.5));
+}
+
+function isOppositeDir(a: NavDir, b: NavDir): boolean {
+  return (
+    (a === 'left' && b === 'right') ||
+    (a === 'right' && b === 'left') ||
+    (a === 'up' && b === 'down') ||
+    (a === 'down' && b === 'up')
+  );
+}
+
+function isEditableControl(el: HTMLElement | null): el is HTMLSelectElement | HTMLInputElement {
+  if (!el) return false;
+  if (el instanceof HTMLSelectElement) return true;
+  return el instanceof HTMLInputElement && el.type === 'range';
 }
 
 function isVisible(el: HTMLElement): boolean {
@@ -42,6 +61,18 @@ function getFocusable(scope: HTMLElement): HTMLElement[] {
   return Array.from(scope.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(isVisible);
 }
 
+function getNavZone(el: HTMLElement): HTMLElement | null {
+  return el.closest<HTMLElement>(
+    '.modal-tabs, .modal-footer, .modal-header, .card, .daily-card, .mp-banner',
+  );
+}
+
+/**
+ * Predictable, console-grade Card-Aware & Row-Aware Spatial Navigator.
+ * - Up/Down inside a card ALWAYS steps row-by-row without skipping narrow controls or sliders.
+ * - Left/Right moves cleanly across the current row, hopping across adjacent columns only at row edges.
+ * - Header / Tab Bar / Footer stay strictly horizontal on Left/Right (never flying diagonally into cards).
+ */
 export function findSpatialCandidate(
   current: HTMLElement,
   candidates: readonly HTMLElement[],
@@ -50,66 +81,132 @@ export function findSpatialCandidate(
   const cur = current.getBoundingClientRect();
   const curCx = (cur.left + cur.right) * 0.5;
   const curCy = (cur.top + cur.bottom) * 0.5;
+  const curZone = getNavZone(current);
+  const inHorizontalBar = Boolean(
+    curZone?.classList.contains('modal-tabs') ||
+      curZone?.classList.contains('modal-footer') ||
+      curZone?.classList.contains('modal-header'),
+  );
   const tol = 6;
 
-  let bestAligned: { el: HTMLElement; gap: number; perp: number } | null = null;
-  let bestFallback: { el: HTMLElement; score: number } | null = null;
+  // Special ergonomic entry: pressing DOWN from the top-right PLAY button enters the active tab!
+  if (dir === 'down' && curZone?.classList.contains('modal-header')) {
+    const selectedTab = candidates.find(
+      (c) => c.classList.contains('selected') && Boolean(c.closest('.modal-tabs')),
+    );
+    if (selectedTab) return selectedTab;
+  }
+
+  // ==================== VERTICAL NAVIGATION (UP / DOWN) ====================
+  if (dir === 'up' || dir === 'down') {
+    const directional: Array<{
+      el: HTMLElement;
+      r: DOMRect;
+      cx: number;
+      gap: number;
+      overlaps: boolean;
+      perp: number;
+      sameZone: boolean;
+    }> = [];
+
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (el === current) continue;
+      const r = el.getBoundingClientRect();
+      const gap = dir === 'down' ? r.top - cur.bottom : cur.top - r.bottom;
+      if (gap < -tol) continue;
+      const cx = (r.left + r.right) * 0.5;
+      const overlaps = r.right > cur.left + 2 && r.left < cur.right - 2;
+      const perp = Math.abs(cx - curCx);
+      const zone = getNavZone(el);
+      directional.push({
+        el,
+        r,
+        cx,
+        gap: Math.max(0, gap),
+        overlaps,
+        perp,
+        sameZone: Boolean(curZone && zone === curZone),
+      });
+    }
+
+    if (directional.length === 0) return null;
+
+    // 1. Inside the same card: ALWAYS advance to the very next row (never skipping sliders or narrow rows!)
+    const sameCard = directional.filter((d) => d.sameZone);
+    if (sameCard.length > 0) {
+      let minGap = Number.POSITIVE_INFINITY;
+      for (const item of sameCard) {
+        if (item.gap < minGap) minGap = item.gap;
+      }
+      const nextRow = sameCard.filter((item) => item.gap <= minGap + 18);
+      nextRow.sort((a, b) => a.perp - b.perp || a.gap - b.gap);
+      return nextRow[0]?.el ?? null;
+    }
+
+    // 2. Moving between zones (e.g., tabs -> cards, card -> footer, card -> lower card):
+    // Prefer horizontally aligned items in the nearest zone below/above
+    const aligned = directional.filter((d) => d.overlaps);
+    if (aligned.length > 0) {
+      aligned.sort((a, b) => a.gap - b.gap || a.perp - b.perp);
+      return aligned[0]?.el ?? null;
+    }
+    directional.sort((a, b) => a.gap + a.perp * 1.4 - (b.gap + b.perp * 1.4));
+    return directional[0]?.el ?? null;
+  }
+
+  // ==================== HORIZONTAL NAVIGATION (LEFT / RIGHT) ====================
+  const sameRowSameZone: Array<{ el: HTMLElement; gap: number; perp: number }> = [];
+  const otherZoneSameBand: Array<{ el: HTMLElement; gap: number; perp: number }> = [];
 
   for (let i = 0; i < candidates.length; i++) {
     const el = candidates[i];
     if (el === current) continue;
     const r = el.getBoundingClientRect();
-    const cx = (r.left + r.right) * 0.5;
+    const gap = dir === 'right' ? r.left - cur.right : cur.left - r.right;
+    if (gap < -tol) continue;
+
     const cy = (r.top + r.bottom) * 0.5;
+    const perp = Math.abs(cy - curCy);
+    const vOverlap = r.bottom > cur.top + 2 && r.top < cur.bottom - 2;
+    const zone = getNavZone(el);
+    const sameZone = Boolean(curZone && zone === curZone);
 
-    let gap = 0;
-    let overlaps = false;
-    let perp = 0;
-
-    if (dir === 'right') {
-      if (r.left < cur.right - tol) continue;
-      gap = Math.max(0, r.left - cur.right);
-      overlaps = r.bottom > cur.top + 2 && r.top < cur.bottom - 2;
-      perp = Math.abs(cy - curCy);
-    } else if (dir === 'left') {
-      if (r.right > cur.left + tol) continue;
-      gap = Math.max(0, cur.left - r.right);
-      overlaps = r.bottom > cur.top + 2 && r.top < cur.bottom - 2;
-      perp = Math.abs(cy - curCy);
-    } else if (dir === 'down') {
-      if (r.top < cur.bottom - tol) continue;
-      gap = Math.max(0, r.top - cur.bottom);
-      overlaps = r.right > cur.left + 2 && r.left < cur.right - 2;
-      perp = Math.abs(cx - curCx);
-    } else {
-      if (r.bottom > cur.top + tol) continue;
-      gap = Math.max(0, cur.top - r.bottom);
-      overlaps = r.right > cur.left + 2 && r.left < cur.right - 2;
-      perp = Math.abs(cx - curCx);
-    }
-
-    if (overlaps) {
-      if (
-        !bestAligned ||
-        gap < bestAligned.gap - 4 ||
-        (Math.abs(gap - bestAligned.gap) <= 4 && perp < bestAligned.perp)
-      ) {
-        bestAligned = { el, gap, perp };
-      }
-    } else {
-      const score = gap + 2.4 * perp;
-      if (!bestFallback || score < bestFallback.score) {
-        bestFallback = { el, score };
+    if (sameZone && (vOverlap || perp <= 20)) {
+      sameRowSameZone.push({ el, gap: Math.max(0, gap), perp });
+    } else if (!sameZone && !inHorizontalBar) {
+      // Allow clean cross-column card hopping ONLY to another card/banner (never up into tabs or down into footer)
+      const targetInCard = Boolean(
+        zone &&
+          (zone.classList.contains('card') ||
+            zone.classList.contains('daily-card') ||
+            zone.classList.contains('mp-banner')),
+      );
+      if (targetInCard) {
+        otherZoneSameBand.push({ el, gap: Math.max(0, gap), perp });
       }
     }
   }
 
-  return bestAligned?.el ?? bestFallback?.el ?? null;
+  if (sameRowSameZone.length > 0) {
+    sameRowSameZone.sort((a, b) => a.gap - b.gap || a.perp - b.perp);
+    return sameRowSameZone[0]?.el ?? null;
+  }
+
+  if (otherZoneSameBand.length > 0) {
+    otherZoneSameBand.sort((a, b) => a.perp * 2.4 + a.gap - (b.perp * 2.4 + b.gap));
+    return otherZoneSameBand[0]?.el ?? null;
+  }
+
+  return null;
 }
 
 /**
- * Full Controller-Only UI Navigator for native `<dialog>` menus, tabs, dropdowns, and sliders.
- * Uses top-layer `popover="manual"` so the glyph hint bar stays sharp above `<dialog>::backdrop`.
+ * Console-Grade Controller UI Navigator for native `<dialog>` menus, tabs, dropdowns, and sliders.
+ * - Navigation mode: D-Pad / Stick strictly moves the amber focus selector (never mutates dropdowns/sliders accidentally!).
+ * - Edit mode: Press Confirm (✕ / A) on any `<select>` or `<input type="range">` to lock into cyan Edit Mode,
+ *   adjust cleanly with ◀ ▶, then Confirm (✕) to save or Back (○) to revert without closing the menu.
+ * - Stick snap-back suppression: Schmitt trigger hysteresis + 190 ms opposite-axis rebound guard.
  */
 export class GamepadUiNavigator {
   private readonly callbacks: GamepadNavCallbacks;
@@ -120,9 +217,25 @@ export class GamepadUiNavigator {
   private prevMenu = false;
   private prevL1 = false;
   private prevR1 = false;
+
+  // Direction state with separate D-Pad vs Analog Stick hysteresis & snap-back protection
   private heldDir: NavDir | null = null;
+  private heldSource: 'dpad' | 'stick' | null = null;
+  private stickLatchedDir: NavDir | null = null;
+  private lastStickDir: NavDir | null = null;
+  private stickReleasedAtMs = -10_000;
   private nextRepeatMs = 0;
   private lastMenuToggleMs = -1000;
+
+  // Explicit Edit-Lock mode for <select> and <input type="range">
+  private editingFocusId: string | null = null;
+  private editingEl: HTMLSelectElement | HTMLInputElement | null = null;
+  private editingOriginalValue = '';
+
+  // Pointer jitter guard (only hide controller ring on real intentional mouse movement > 28px)
+  private lastPointerX: number | null = null;
+  private lastPointerY: number | null = null;
+
   private hintBarEl: HTMLElement | null = null;
   private lastHintHtml = '';
   private lastScope: HTMLElement | null = null;
@@ -131,8 +244,34 @@ export class GamepadUiNavigator {
     this.callbacks = callbacks;
     window.addEventListener(
       'pointermove',
+      (e) => {
+        if (!this.active) {
+          this.lastPointerX = e.clientX;
+          this.lastPointerY = e.clientY;
+          return;
+        }
+        if (this.lastPointerX === null || this.lastPointerY === null) {
+          this.lastPointerX = e.clientX;
+          this.lastPointerY = e.clientY;
+          return;
+        }
+        const dist = Math.hypot(e.clientX - this.lastPointerX, e.clientY - this.lastPointerY);
+        if (dist > POINTER_EXIT_PX) {
+          this.lastPointerX = e.clientX;
+          this.lastPointerY = e.clientY;
+          this.exitEditMode(false);
+          this.setActive(false);
+        }
+      },
+      { passive: true },
+    );
+    window.addEventListener(
+      'pointerdown',
       () => {
-        if (this.active) this.setActive(false);
+        if (this.active) {
+          this.exitEditMode(false);
+          this.setActive(false);
+        }
       },
       { passive: true },
     );
@@ -199,10 +338,19 @@ export class GamepadUiNavigator {
 
   setSuspended(suspended: boolean): void {
     this.suspended = suspended;
-    if (!suspended) this.syncSnapshot();
+    if (suspended) {
+      this.exitEditMode(false);
+    } else {
+      this.syncSnapshot();
+    }
+  }
+
+  isEditingControl(): boolean {
+    return this.editingEl !== null || this.editingFocusId !== null;
   }
 
   syncSnapshot(): void {
+    this.exitEditMode(false);
     const pad = this.getPrimaryPad();
     if (!pad) {
       this.prevConfirm = false;
@@ -211,6 +359,8 @@ export class GamepadUiNavigator {
       this.prevL1 = false;
       this.prevR1 = false;
       this.heldDir = null;
+      this.heldSource = null;
+      this.stickLatchedDir = null;
       return;
     }
     const b = this.callbacks.getBindings();
@@ -219,14 +369,19 @@ export class GamepadUiNavigator {
     this.prevMenu = isGamepadActionPressed(pad, b.gamepad.menu, b.gamepadDeadzone);
     this.prevL1 = isPadBtn(pad, 4);
     this.prevR1 = isPadBtn(pad, 5);
-    this.heldDir = this.readDirection(pad);
+    const read = this.readDirection(pad, performance.now());
+    this.heldDir = read.dir;
+    this.heldSource = read.source;
     this.nextRepeatMs = performance.now() + REPEAT_INITIAL_MS;
   }
 
   private setActive(isActive: boolean): void {
     this.active = isActive;
     document.body.classList.toggle('gamepad-nav-active', isActive);
-    if (!isActive) this.hideHintBar();
+    if (!isActive) {
+      document.body.classList.remove('gamepad-editing-control');
+      this.hideHintBar();
+    }
   }
 
   private getPrimaryPad(): Gamepad | null {
@@ -237,7 +392,7 @@ export class GamepadUiNavigator {
     );
   }
 
-  private readDirection(pad: Gamepad): NavDir | null {
+  private readDpadDir(pad: Gamepad): NavDir | null {
     const up = isPadBtn(pad, 12);
     const down = isPadBtn(pad, 13);
     const left = isPadBtn(pad, 14);
@@ -247,21 +402,115 @@ export class GamepadUiNavigator {
     if (left && !right) return 'left';
     if (right && !left) return 'right';
 
-    const ax = pad.axes[0] ?? 0;
-    const ay = pad.axes[1] ?? 0;
-    if (Math.abs(ax) > 0.55 || Math.abs(ay) > 0.55) {
-      if (Math.abs(ax) >= Math.abs(ay)) return ax < 0 ? 'left' : 'right';
-      return ay < 0 ? 'up' : 'down';
+    // Non-standard Linux/HID D-Pad axes fallback (axes[6]/axes[7])
+    if (pad.mapping !== 'standard' && pad.axes.length >= 8) {
+      const hx = pad.axes[6] ?? 0;
+      const hy = pad.axes[7] ?? 0;
+      if (Math.abs(hx) > 0.5) return hx < 0 ? 'left' : 'right';
+      if (Math.abs(hy) > 0.5) return hy < 0 ? 'up' : 'down';
     }
     return null;
+  }
+
+  private readDirection(
+    pad: Gamepad,
+    nowMs: number,
+  ): { dir: NavDir | null; source: 'dpad' | 'stick' | null } {
+    // 1. Digital D-Pad always takes immediate priority (no stick snap-back lockout!)
+    const dpad = this.readDpadDir(pad);
+    if (dpad) {
+      return { dir: dpad, source: 'dpad' };
+    }
+
+    // 2. Analog Left Stick with Schmitt-trigger hysteresis + opposite-axis snap-back suppression!
+    const ax = pad.axes[0] ?? 0;
+    const ay = pad.axes[1] ?? 0;
+    const mag = Math.hypot(ax, ay);
+
+    if (this.stickLatchedDir) {
+      if (mag < STICK_RELEASE) {
+        this.lastStickDir = this.stickLatchedDir;
+        this.stickReleasedAtMs = nowMs;
+        this.stickLatchedDir = null;
+        return { dir: null, source: null };
+      }
+      // Keep latched direction while tilted unless decisively pushed to a new direction
+      if (mag >= STICK_ENGAGE) {
+        const nextDir: NavDir =
+          Math.abs(ax) >= Math.abs(ay) ? (ax < 0 ? 'left' : 'right') : ay < 0 ? 'up' : 'down';
+        this.stickLatchedDir = nextDir;
+      }
+      return { dir: this.stickLatchedDir, source: 'stick' };
+    }
+
+    if (mag >= STICK_ENGAGE) {
+      const candidate: NavDir =
+        Math.abs(ax) >= Math.abs(ay) ? (ax < 0 ? 'left' : 'right') : ay < 0 ? 'up' : 'down';
+      // Suppress mechanical spring snap-back crossing center to opposite axis within 190 ms!
+      if (
+        this.lastStickDir &&
+        isOppositeDir(candidate, this.lastStickDir) &&
+        nowMs - this.stickReleasedAtMs < STICK_SNAPBACK_LOCKOUT_MS
+      ) {
+        return { dir: null, source: null };
+      }
+      this.stickLatchedDir = candidate;
+      return { dir: candidate, source: 'stick' };
+    }
+
+    return { dir: null, source: null };
+  }
+
+  private resolveEditingElement(scope: HTMLElement): HTMLSelectElement | HTMLInputElement | null {
+    if (this.editingEl?.isConnected && scope.contains(this.editingEl)) {
+      return this.editingEl;
+    }
+    if (this.editingFocusId) {
+      const found = scope.querySelector<HTMLElement>(`[data-focus-id="${this.editingFocusId}"]`);
+      if (isEditableControl(found)) {
+        this.editingEl = found;
+        found.classList.add('gp-editing');
+        return found;
+      }
+    }
+    if (this.editingEl || this.editingFocusId) {
+      this.exitEditMode(false);
+    }
+    return null;
+  }
+
+  private enterEditMode(el: HTMLSelectElement | HTMLInputElement): void {
+    this.exitEditMode(false);
+    this.editingEl = el;
+    this.editingFocusId = el.getAttribute('data-focus-id');
+    this.editingOriginalValue = el.value;
+    el.classList.add('gp-editing');
+    document.body.classList.add('gamepad-editing-control');
+    this.callbacks.onFeedback?.('confirm');
+  }
+
+  private exitEditMode(revert: boolean): void {
+    const el = this.editingEl;
+    if (el) {
+      if (revert && el.isConnected && el.value !== this.editingOriginalValue) {
+        el.value = this.editingOriginalValue;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      el.classList.remove('gp-editing');
+    }
+    this.editingEl = null;
+    this.editingFocusId = null;
+    this.editingOriginalValue = '';
+    document.body.classList.remove('gamepad-editing-control');
   }
 
   private ensureInitialFocus(scope: HTMLElement): HTMLElement | null {
     const active = document.activeElement as HTMLElement | null;
     if (active && scope.contains(active) && isVisible(active)) return active;
     const pref =
-      scope.querySelector<HTMLElement>('[autofocus]:not(:disabled)') ??
-      scope.querySelector<HTMLElement>('.btn.primary:not(:disabled)') ??
+      scope.querySelector<HTMLElement>('.modal-tabs button.selected:not(:disabled)') ??
+      scope.querySelector<HTMLElement>('[data-focus-id="btn-deploy"]:not(:disabled)') ??
       getFocusable(scope)[0] ??
       null;
     if (pref) {
@@ -272,6 +521,7 @@ export class GamepadUiNavigator {
   }
 
   private cycleTabs(scope: HTMLElement, delta: -1 | 1): void {
+    this.exitEditMode(false);
     const tabs = Array.from(
       scope.querySelectorAll<HTMLButtonElement>('.modal-tabs button:not(:disabled)'),
     ).filter(isVisible);
@@ -279,12 +529,19 @@ export class GamepadUiNavigator {
     let idx = tabs.findIndex((b) => b.classList.contains('selected'));
     if (idx < 0) idx = 0;
     const next = tabs[(idx + delta + tabs.length) % tabs.length];
+    const nextFocusId = next.getAttribute('data-focus-id');
     next.click();
-    next.focus({ preventScroll: true });
+    // Re-query inside the freshly rendered DOM (never focus a detached button!)
+    if (nextFocusId) {
+      const fresh = scope.querySelector<HTMLElement>(`[data-focus-id="${nextFocusId}"]`);
+      fresh?.focus({ preventScroll: true });
+    } else if (next.isConnected) {
+      next.focus({ preventScroll: true });
+    }
     this.callbacks.onFeedback?.('move');
   }
 
-  private adjustFocused(el: HTMLElement, delta: -1 | 1): boolean {
+  private adjustEditableControl(el: HTMLSelectElement | HTMLInputElement, delta: -1 | 1): boolean {
     if (el instanceof HTMLInputElement && el.type === 'range') {
       const min = el.min !== '' ? Number(el.min) : 0;
       const max = el.max !== '' ? Number(el.max) : 100;
@@ -313,31 +570,49 @@ export class GamepadUiNavigator {
   }
 
   private activateFocused(scope: HTMLElement): void {
+    const editing = this.resolveEditingElement(scope);
+    if (editing) {
+      // Confirm & exit Edit Mode, keeping focus locked on this exact control!
+      this.exitEditMode(false);
+      editing.focus({ preventScroll: true });
+      this.callbacks.onFeedback?.('confirm');
+      return;
+    }
+
     const el = this.ensureInitialFocus(scope);
     if (!el) return;
+
     if (el instanceof HTMLInputElement && el.type === 'checkbox') {
       el.checked = !el.checked;
       el.dispatchEvent(new Event('change', { bubbles: true }));
       this.callbacks.onFeedback?.('confirm');
       return;
     }
-    if (
-      el instanceof HTMLSelectElement ||
-      (el instanceof HTMLInputElement && el.type === 'range')
-    ) {
-      this.adjustFocused(el, 1);
+
+    if (isEditableControl(el)) {
+      this.enterEditMode(el);
       return;
     }
+
     this.callbacks.onFeedback?.('confirm');
     el.click();
   }
 
   private moveFocus(scope: HTMLElement, dir: NavDir): void {
-    const cur = this.ensureInitialFocus(scope);
-    if (!cur) return;
-    if ((dir === 'left' || dir === 'right') && this.adjustFocused(cur, dir === 'right' ? 1 : -1)) {
+    const editing = this.resolveEditingElement(scope);
+    if (editing) {
+      // Inside Edit Mode: Left/Right (or Up/Down on <select>) adjusts the locked control smoothly!
+      if (dir === 'left' || dir === 'right') {
+        this.adjustEditableControl(editing, dir === 'right' ? 1 : -1);
+      } else if (editing instanceof HTMLSelectElement) {
+        this.adjustEditableControl(editing, dir === 'down' ? 1 : -1);
+      }
       return;
     }
+
+    const cur = this.ensureInitialFocus(scope);
+    if (!cur) return;
+
     const next = findSpatialCandidate(cur, getFocusable(scope), dir);
     if (next) {
       next.focus({ preventScroll: true });
@@ -360,17 +635,25 @@ export class GamepadUiNavigator {
     const ok = fam === 'playstation' ? '✕' : fam === 'nintendo' ? 'B' : 'A';
     const back = fam === 'playstation' ? '○' : fam === 'nintendo' ? 'A' : 'B';
     const tabs = fam === 'playstation' ? 'L1 / R1' : fam === 'nintendo' ? 'L / R' : 'LB / RB';
+    const editing = this.resolveEditingElement(scope);
     const focused = document.activeElement as HTMLElement | null;
-    const adj =
-      (focused instanceof HTMLInputElement && focused.type === 'range') ||
-      focused instanceof HTMLSelectElement;
 
-    const html = [
-      '<kbd>D-PAD / STICK</kbd> MOVE',
-      adj ? '<kbd>◀ ▶</kbd> ADJUST' : `<kbd>${ok}</kbd> SELECT`,
-      `<kbd>${back}</kbd> RESUME`,
-      `<kbd>${tabs}</kbd> TABS`,
-    ].join('<span class="ghb-sep">·</span>');
+    let html: string;
+    if (editing) {
+      html = [
+        '<kbd>◀ ▶</kbd> ADJUST VALUE',
+        `<kbd>${ok}</kbd> DONE`,
+        `<kbd>${back}</kbd> CANCEL`,
+      ].join('<span class="ghb-sep">·</span>');
+    } else {
+      const actionLbl = isEditableControl(focused) ? 'EDIT VALUE' : 'SELECT';
+      html = [
+        '<kbd>D-PAD / STICK</kbd> MOVE',
+        `<kbd>${ok}</kbd> ${actionLbl}`,
+        `<kbd>${back}</kbd> RESUME`,
+        `<kbd>${tabs}</kbd> TABS`,
+      ].join('<span class="ghb-sep">·</span>');
+    }
 
     if (html !== this.lastHintHtml) {
       this.lastHintHtml = html;
@@ -385,6 +668,7 @@ export class GamepadUiNavigator {
     const pad = this.getPrimaryPad();
 
     if (!scope || !pad) {
+      this.exitEditMode(false);
       this.hideHintBar();
       this.lastScope = scope;
       if (pad) {
@@ -399,6 +683,7 @@ export class GamepadUiNavigator {
     }
 
     if (scope !== this.lastScope) {
+      this.exitEditMode(false);
       this.lastScope = scope;
       if (this.active) {
         this.ensureInitialFocus(scope);
@@ -412,20 +697,30 @@ export class GamepadUiNavigator {
     const curMenu = isGamepadActionPressed(pad, b.gamepad.menu, b.gamepadDeadzone);
     const curL1 = isPadBtn(pad, 4);
     const curR1 = isPadBtn(pad, 5);
-    const dir = this.readDirection(pad);
+    const { dir, source } = this.readDirection(pad, nowMs);
 
     if ((dir || curConfirm || curBack || curMenu || curL1 || curR1) && !this.active) {
       this.setActive(true);
       this.ensureInitialFocus(scope);
+      this.promoteHintBar();
     }
 
     if (curMenu && !this.prevMenu && nowMs - this.lastMenuToggleMs > 240) {
       this.lastMenuToggleMs = nowMs;
+      this.exitEditMode(false);
       this.callbacks.onFeedback?.('back');
       this.callbacks.onMenuToggle();
     } else if (curBack && !this.prevBack) {
-      this.callbacks.onFeedback?.('back');
-      this.callbacks.onBack();
+      const editing = this.resolveEditingElement(scope);
+      if (editing) {
+        // Back (○) cancels Edit Mode cleanly & reverts value WITHOUT closing the whole menu!
+        this.exitEditMode(true);
+        editing.focus({ preventScroll: true });
+        this.callbacks.onFeedback?.('back');
+      } else {
+        this.callbacks.onFeedback?.('back');
+        this.callbacks.onBack();
+      }
     } else if (curConfirm && !this.prevConfirm) {
       this.activateFocused(scope);
     } else if (curL1 && !this.prevL1) {
@@ -433,8 +728,9 @@ export class GamepadUiNavigator {
     } else if (curR1 && !this.prevR1) {
       this.cycleTabs(scope, 1);
     } else if (dir) {
-      if (dir !== this.heldDir) {
+      if (dir !== this.heldDir || source !== this.heldSource) {
         this.heldDir = dir;
+        this.heldSource = source;
         this.nextRepeatMs = nowMs + REPEAT_INITIAL_MS;
         this.moveFocus(scope, dir);
       } else if (nowMs >= this.nextRepeatMs) {
@@ -443,6 +739,7 @@ export class GamepadUiNavigator {
       }
     } else {
       this.heldDir = null;
+      this.heldSource = null;
     }
 
     this.prevConfirm = curConfirm;

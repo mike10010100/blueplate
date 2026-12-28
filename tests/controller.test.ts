@@ -22,6 +22,7 @@ import {
   TRIGGER_MODE_VIBRATION,
   TRIGGER_MODE_WEAPON,
 } from '../src/input/dualsenseHaptics';
+import { findSpatialCandidate } from '../src/input/gamepadNav';
 import { HapticsEngine } from '../src/input/haptics';
 import { computeRightStickLookRates } from '../src/input/inputManager';
 import { GameWorld } from '../src/sim/world';
@@ -177,5 +178,61 @@ describe('PS5 DualSense WebHID packets, FPS adaptive triggers, LEDs & haptics', 
     const landFrame = eng.computeFrame(h, 1.0, 120, false);
     expect(landFrame.strong).toBeGreaterThan(0.5);
     expect(landFrame.highPriority).toBe(true);
+  });
+
+  it('navigates card rows without skipping sliders/narrow buttons and contains horizontal bar focus', () => {
+    const makeZone = (cls: string) =>
+      ({
+        classList: { contains: (c: string) => c === cls },
+      }) as unknown as HTMLElement;
+
+    const cardLeft = makeZone('card');
+    const cardRight = makeZone('card');
+    const footer = makeZone('modal-footer');
+
+    const makeEl = (
+      id: string,
+      zone: HTMLElement,
+      left: number,
+      top: number,
+      right: number,
+      bottom: number,
+    ) =>
+      ({
+        id,
+        classList: { contains: () => false },
+        closest: () => zone,
+        getBoundingClientRect: () => ({
+          left,
+          top,
+          right,
+          bottom,
+          width: right - left,
+          height: bottom - top,
+          x: left,
+          y: top,
+          toJSON: () => ({}),
+        }),
+      }) as unknown as HTMLElement;
+
+    const resetBtn = makeEl('gp-reset', cardLeft, 250, 620, 377, 652);
+    const sliderSens = makeEl('slider-sens', cardLeft, 476, 664, 616, 680);
+    const toggleAim = makeEl('toggle-aim', cardLeft, 250, 718, 377, 750);
+    const rightBtn = makeEl('btn-right-card', cardRight, 662, 620, 820, 652);
+    const restartBtn = makeEl('btn-restart', footer, 235, 800, 355, 840);
+    const dropInBtn = makeEl('btn-dropin', footer, 363, 800, 468, 840);
+
+    const all = [resetBtn, sliderSens, toggleAim, rightBtn, restartBtn, dropInBtn];
+
+    // DOWN from gp-reset MUST hit sliderSens (never skip over it to toggleAim!)
+    expect(findSpatialCandidate(resetBtn, all, 'down')).toBe(sliderSens);
+    expect(findSpatialCandidate(sliderSens, all, 'down')).toBe(toggleAim);
+
+    // RIGHT from left-card control hops cleanly across gutter to right card
+    expect(findSpatialCandidate(resetBtn, all, 'right')).toBe(rightBtn);
+
+    // RIGHT at end of footer stays cleanly contained (never flies diagonally up into right card!)
+    expect(findSpatialCandidate(restartBtn, all, 'right')).toBe(dropInBtn);
+    expect(findSpatialCandidate(dropInBtn, all, 'right')).toBeNull();
   });
 });

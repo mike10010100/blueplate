@@ -2047,11 +2047,11 @@ export class HudController {
             <button type="button" class="btn" data-gp-reset data-focus-id="gp-reset">RESET DEFAULTS</button>
           </div>
           <label class="slider-row">
-            <span>Right-Stick Aim Sens (${b.lookSensitivity.toFixed(2)}×)</span>
+            <span data-slider-val="lookSensitivity">Right-Stick Aim Sens (${b.lookSensitivity.toFixed(2)}×)</span>
             <input type="range" min="0.5" max="2.5" step="0.05" value="${b.lookSensitivity}" data-gp-slider="lookSensitivity" data-focus-id="slider-lookSensitivity" />
           </label>
           <label class="slider-row">
-            <span>Stick Deadzone (${Math.round(b.gamepadDeadzone * 100)}%)</span>
+            <span data-slider-val="gamepadDeadzone">Stick Deadzone (${Math.round(b.gamepadDeadzone * 100)}%)</span>
             <input type="range" min="0.04" max="0.32" step="0.01" value="${b.gamepadDeadzone}" data-gp-slider="gamepadDeadzone" data-focus-id="slider-gamepadDeadzone" />
           </label>
           <div class="btn-row" style="margin-top:8px">
@@ -2095,11 +2095,11 @@ export class HudController {
             </button>
           </div>
           <label class="slider-row">
-            <span>Body Rumble (${Math.round(b.hapticsIntensity * 100)}%)</span>
+            <span data-slider-val="hapticsIntensity">Body Rumble (${Math.round(b.hapticsIntensity * 100)}%)</span>
             <input type="range" min="0" max="1" step="0.05" value="${b.hapticsIntensity}" data-gp-slider="hapticsIntensity" data-focus-id="slider-haptics" />
           </label>
           <label class="slider-row">
-            <span>Adaptive Triggers (${Math.round(b.triggerResistanceIntensity * 100)}%)</span>
+            <span data-slider-val="triggerResistanceIntensity">Adaptive Triggers (${Math.round(b.triggerResistanceIntensity * 100)}%)</span>
             <input type="range" min="0" max="1" step="0.05" value="${b.triggerResistanceIntensity}" data-gp-slider="triggerResistanceIntensity" data-focus-id="slider-triggers" />
           </label>
           <p class="pack-desc" style="margin-bottom:8px">Test tactile cues on your controller:</p>
@@ -2179,7 +2179,7 @@ export class HudController {
               <input type="text" id="bp-forge-title" value="${escapeHtml(this.forgeData.title)}" maxlength="48" data-focus-id="input-forge-title" />
             </label>
             <label class="field">
-              Brush Size (${this.forgeBrushRadius.toFixed(1)} cells)
+              <span data-slider-val="forgeBrushRadius">Brush Size (${this.forgeBrushRadius.toFixed(1)} cells)</span>
               <input type="range" min="1.5" max="6.5" step="0.5" value="${this.forgeBrushRadius}" data-forge-radius data-focus-id="slider-forge-rad" />
             </label>
           </div>
@@ -2222,7 +2222,7 @@ export class HudController {
           </div>
 
           <div class="btn-row" style="margin-bottom:6px">
-            <input type="text" id="bp-forge-code-in" value="${escapeHtml(this.forgeExportCode)}" placeholder="Exported BPM1:... code or paste to import" style="flex:1;min-width:140px;background:rgba(3,10,20,0.85);color:var(--cyan);border:1px solid rgba(56,232,255,0.28);border-radius:6px;padding:5px 8px;font-family:var(--font-mono);font-size:10.5px" />
+            <input type="text" id="bp-forge-code-in" data-focus-id="input-forge-code" value="${escapeHtml(this.forgeExportCode)}" placeholder="Exported BPM1:... code or paste to import" style="flex:1;min-width:140px;background:rgba(3,10,20,0.85);color:var(--cyan);border:1px solid rgba(56,232,255,0.28);border-radius:6px;padding:5px 8px;font-family:var(--font-mono);font-size:10.5px" />
             <button type="button" class="btn" style="padding:5px 9px;font-size:10.5px" data-forge-import data-focus-id="btn-forge-import">IMPORT BPM1</button>
           </div>
 
@@ -2236,7 +2236,7 @@ export class HudController {
                       (cm, idx) => `
                     <div class="lb-row">
                       <span><strong>${escapeHtml(cm.title)}</strong> by @${escapeHtml(cm.handle.slice(0, 16))} (${cm.biome.toUpperCase()})</span>
-                      <button type="button" class="btn primary" style="padding:3px 8px;font-size:10px" data-forge-load-comm="${idx}">LOAD</button>
+                      <button type="button" class="btn primary" style="padding:3px 8px;font-size:10px" data-forge-load-comm="${idx}" data-focus-id="forge-load-comm-${idx}">LOAD</button>
                     </div>`,
                     )
                     .join('')}
@@ -2355,9 +2355,9 @@ export class HudController {
             </div>
           ${
             st.manualOfferCode
-              ? `<textarea class="mp-code-box" readonly id="bp-mp-offer-out">${escapeHtml(st.manualOfferCode)}</textarea>
+              ? `<textarea class="mp-code-box" readonly id="bp-mp-offer-out" data-focus-id="out-mp-offer">${escapeHtml(st.manualOfferCode)}</textarea>
                  <div class="btn-row" style="margin-bottom:8px">
-                   <input type="text" id="bp-mp-answer-in" placeholder="Paste Guest SKMA1:... answer code" style="flex:1;min-width:140px;background:rgba(3,10,20,0.85);color:var(--text-main);border:1px solid rgba(255,255,255,0.2);border-radius:6px;padding:6px 8px;font-family:var(--font-mono);font-size:11px" />
+                   <input type="text" id="bp-mp-answer-in" data-focus-id="input-mp-answer" placeholder="Paste Guest SKMA1:... answer code" style="flex:1;min-width:140px;background:rgba(3,10,20,0.85);color:var(--text-main);border:1px solid rgba(255,255,255,0.2);border-radius:6px;padding:6px 8px;font-family:var(--font-mono);font-size:11px" />
                    <button type="button" class="btn primary" data-mp-accept-answer data-focus-id="btn-mp-accept">ACCEPT ANSWER</button>
                  </div>`
               : ''
@@ -2365,12 +2365,12 @@ export class HudController {
 
           <div style="border-top:1px solid rgba(255,255,255,0.1);margin:10px 0 8px;padding-top:10px">
             <div class="btn-row" style="margin-bottom:6px">
-              <input type="text" id="bp-mp-offer-in" placeholder="Guest: Paste Host SKM1:... offer code" style="flex:1;min-width:140px;background:rgba(3,10,20,0.85);color:var(--text-main);border:1px solid rgba(255,255,255,0.2);border-radius:6px;padding:6px 8px;font-family:var(--font-mono);font-size:11px" />
+              <input type="text" id="bp-mp-offer-in" data-focus-id="input-mp-offer" placeholder="Guest: Paste Host SKM1:... offer code" style="flex:1;min-width:140px;background:rgba(3,10,20,0.85);color:var(--text-main);border:1px solid rgba(255,255,255,0.2);border-radius:6px;padding:6px 8px;font-family:var(--font-mono);font-size:11px" />
               <button type="button" class="btn selected" data-mp-join-offer data-focus-id="btn-mp-join-code">JOIN CODE</button>
             </div>
             ${
               st.manualAnswerCode
-                ? `<textarea class="mp-code-box" readonly id="bp-mp-answer-out">${escapeHtml(st.manualAnswerCode)}</textarea>`
+                ? `<textarea class="mp-code-box" readonly id="bp-mp-answer-out" data-focus-id="out-mp-answer">${escapeHtml(st.manualAnswerCode)}</textarea>`
                 : ''
             }
           </div>
@@ -2493,7 +2493,7 @@ export class HudController {
                     (ct, idx) => `
                   <div class="lb-row">
                     <span><strong>${getTribeEmblemGlyph(ct.record.emblem)} [${escapeHtml(ct.record.tag)}] ${escapeHtml(ct.record.name)}</strong> · founder @${escapeHtml(ct.founderHandle.slice(0, 18))}</span>
-                    <button type="button" class="btn primary" style="padding:3px 8px;font-size:10px" data-tribe-rep-idx="${idx}">REP [${escapeHtml(ct.record.tag)}]</button>
+                    <button type="button" class="btn primary" style="padding:3px 8px;font-size:10px" data-tribe-rep-idx="${idx}" data-focus-id="tribe-rep-${idx}">REP [${escapeHtml(ct.record.tag)}]</button>
                   </div>`,
                   )
                   .join('')}
@@ -2534,7 +2534,7 @@ export class HudController {
             <p class="brand-sub">${escapeHtml(activeMap.name)} · ${escapeHtml(activeMap.subtitle)}</p>
           </div>
           <form method="dialog">
-            <button class="btn primary" value="deploy" data-focus-id="btn-deploy" autofocus>PLAY · ${modeLabel}</button>
+            <button class="btn primary" value="deploy" data-focus-id="btn-deploy">PLAY · ${modeLabel}</button>
           </form>
         </div>
 
@@ -2620,12 +2620,16 @@ export class HudController {
       ?.addEventListener('input', (e) => {
         this.forgeData.title = (e.target as HTMLInputElement).value.slice(0, 48);
       });
-    this.dialog
-      .querySelector<HTMLInputElement>('[data-forge-radius]')
-      ?.addEventListener('change', (e) => {
-        this.forgeBrushRadius = Number((e.target as HTMLInputElement).value);
-        this.renderDialogBody('slider-forge-rad');
-      });
+    const forgeRadEl = this.dialog.querySelector<HTMLInputElement>('[data-forge-radius]');
+    if (forgeRadEl) {
+      const onForgeRad = () => {
+        this.forgeBrushRadius = Number(forgeRadEl.value);
+        const lbl = this.dialog.querySelector<HTMLElement>('[data-slider-val="forgeBrushRadius"]');
+        if (lbl) lbl.textContent = `Brush Size (${this.forgeBrushRadius.toFixed(1)} cells)`;
+      };
+      forgeRadEl.addEventListener('input', onForgeRad);
+      forgeRadEl.addEventListener('change', onForgeRad);
+    }
     this.dialog.querySelectorAll<HTMLButtonElement>('[data-forge-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.forgeTool = btn.dataset.forgeTool as ForgeBrushTool;
@@ -3134,17 +3138,32 @@ export class HudController {
     });
 
     this.dialog.querySelectorAll<HTMLInputElement>('[data-gp-slider]').forEach((sl) => {
-      sl.addEventListener('change', () => {
+      const applySlider = () => {
         const key = sl.dataset.gpSlider as
           | 'lookSensitivity'
           | 'gamepadDeadzone'
           | 'hapticsIntensity'
           | 'triggerResistanceIntensity';
+        const val = Number(sl.value);
         const next = cloneBindings(this.callbacks.getBindings());
-        next[key] = Number(sl.value);
+        next[key] = val;
         this.callbacks.onUpdateBindings(next);
-        this.renderDialogBody(sl.dataset.focusId);
-      });
+        // Update slider label IN-PLACE (zero full-dialog DOM teardown or focus loss!)
+        const lbl = this.dialog.querySelector<HTMLElement>(`[data-slider-val="${key}"]`);
+        if (lbl) {
+          if (key === 'lookSensitivity') {
+            lbl.textContent = `Right-Stick Aim Sens (${val.toFixed(2)}×)`;
+          } else if (key === 'gamepadDeadzone') {
+            lbl.textContent = `Stick Deadzone (${Math.round(val * 100)}%)`;
+          } else if (key === 'hapticsIntensity') {
+            lbl.textContent = `Body Rumble (${Math.round(val * 100)}%)`;
+          } else {
+            lbl.textContent = `Adaptive Triggers (${Math.round(val * 100)}%)`;
+          }
+        }
+      };
+      sl.addEventListener('input', applySlider);
+      sl.addEventListener('change', applySlider);
     });
 
     this.dialog.querySelectorAll<HTMLButtonElement>('[data-gp-toggle]').forEach((btn) => {
