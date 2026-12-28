@@ -1,9 +1,11 @@
 import {
-  DEFAULT_PUBLIC_APPVIEW,
-  DEFAULT_RELAY_URL,
-  parseAtUri,
-  sanitizeHandle,
-} from '@mike10010100/skymatch';
+  fetchAtRecordWithSlingshotFallback,
+  fetchPublicProfile,
+  listGlobalCollectionDids,
+  resolveMiniDoc,
+} from '@mike10010100/skygame-atproto/client';
+import { readJsonBounded } from '@mike10010100/skygame-atproto/primitives';
+import { parseAtUri, sanitizeHandle } from '@mike10010100/skymatch';
 import { getMapById } from '../content/maps';
 import {
   BP2_PREFIX,
@@ -25,7 +27,6 @@ import { BP1_PREFIX, decodeGhostBP1, encodeGhostBP1 } from './ghostCodec';
 
 export const ROUTE_COLLECTION = 'com.mike10010100.blueplate.route';
 const LOCAL_PB_STORAGE_KEY = 'blueplate_timetrial_pbs_v1';
-const SLINGSHOT_CACHE_URL = 'https://slingshot.microcosm.blue';
 
 export interface RouteRecord {
   mapId: MapId;
@@ -263,47 +264,19 @@ function validateRouteRecord(raw: unknown): RouteRecord | null {
   };
 }
 
-async function resolveDidHandle(did: string): Promise<string> {
-  try {
-    const res = await fetch(
-      `${DEFAULT_PUBLIC_APPVIEW}/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(did)}`,
-      { signal: AbortSignal.timeout(3500) },
-    );
-    if (res.ok) {
-      const p = (await res.json()) as { handle?: string };
-      if (p.handle) return sanitizeHandle(p.handle, 64);
-    }
-  } catch {
-    // Fallback to DID
+async function resolveDidHandle(did: string, fallbackHandle?: string): Promise<string> {
+  const prof = await fetchPublicProfile(did);
+  if (prof?.handle) return sanitizeHandle(prof.handle, 64);
+  if (fallbackHandle && !fallbackHandle.startsWith('did:')) {
+    return sanitizeHandle(fallbackHandle, 64);
   }
   return did;
 }
 
-async function resolvePdsEndpoint(did: string): Promise<string | null> {
-  try {
-    if (did.startsWith('did:plc:')) {
-      const res = await fetch(`https://plc.directory/${encodeURIComponent(did)}`, {
-        signal: AbortSignal.timeout(3500),
-      });
-      if (res.ok) {
-        const doc = (await res.json()) as {
-          service?: Array<{ id?: string; type?: string; serviceEndpoint?: string }>;
-        };
-        const pds = doc.service?.find(
-          (s) => s.id === '#atproto_pds' || s.type === 'AtprotoPersonalDataServer',
-        );
-        if (pds?.serviceEndpoint?.startsWith('https://')) return pds.serviceEndpoint;
-      }
-    }
-  } catch {
-    // Ignore resolution failures
-  }
-  return null;
-}
-
 /**
  * Loads a shared ghost from an ATProto URI (`at://did/com.mike10010100.blueplate.route/rkey`),
- * verifying its `BP2:` deterministic proof in a Web Worker!
+ * resolving via Slingshot edge cache -> sovereign PDS and verifying its `BP2:` deterministic proof
+ * in a Web Worker!
  */
 export async function fetchGhostByAtUri(atUri: string): Promise<{
   entry: RouteLeaderboardEntry;
@@ -313,36 +286,17 @@ export async function fetchGhostByAtUri(atUri: string): Promise<{
   if (!parsed || parsed.collection !== ROUTE_COLLECTION) return null;
 
   let rawValue: unknown = null;
-  // 1. Try Slingshot edge cache first for instant read
+  let resolvedHandle: string | undefined;
   try {
-    const res = await fetch(
-      `${SLINGSHOT_CACHE_URL}/xrpc/com.atproto.repo.getRecord?repo=${encodeURIComponent(parsed.did)}&collection=${encodeURIComponent(parsed.collection)}&rkey=${encodeURIComponent(parsed.rkey)}`,
-      { signal: AbortSignal.timeout(4000) },
+    const fetched = await fetchAtRecordWithSlingshotFallback(
+      parsed.did,
+      parsed.collection,
+      parsed.rkey,
     );
-    if (res.ok) {
-      const json = (await res.json()) as { value?: unknown };
-      rawValue = json.value ?? null;
-    }
+    rawValue = fetched.data.value ?? null;
+    resolvedHandle = fetched.resolvedHandle;
   } catch {
-    // Fallback to direct PDS
-  }
-
-  if (!rawValue) {
-    const pds = await resolvePdsEndpoint(parsed.did);
-    if (pds) {
-      try {
-        const res = await fetch(
-          `${pds}/xrpc/com.atproto.repo.getRecord?repo=${encodeURIComponent(parsed.did)}&collection=${encodeURIComponent(parsed.collection)}&rkey=${encodeURIComponent(parsed.rkey)}`,
-          { signal: AbortSignal.timeout(4500) },
-        );
-        if (res.ok) {
-          const json = (await res.json()) as { value?: unknown };
-          rawValue = json.value ?? null;
-        }
-      } catch {
-        return null;
-      }
-    }
+    return null;
   }
 
   const record = validateRouteRecord(rawValue);
@@ -350,7 +304,7 @@ export async function fetchGhostByAtUri(atUri: string): Promise<{
 
   const [frames, handle, verification] = await Promise.all([
     decodeGhostBP1(record.ghost),
-    resolveDidHandle(parsed.did),
+    resolveDidHandle(parsed.did, resolvedHandle),
     verifyProofInWorker(record.inputProof),
   ]);
 
@@ -409,55 +363,46 @@ export async function fetchRouteLeaderboard(mapId: MapId): Promise<RouteLeaderbo
 
   // Query Bluesky Relay for DIDs publishing blueplate routes
   try {
-    const res = await fetch(
-      `${DEFAULT_RELAY_URL}/xrpc/com.atproto.sync.listReposByCollection?collection=${encodeURIComponent(ROUTE_COLLECTION)}&limit=16`,
-      { signal: AbortSignal.timeout(4000) },
+    const { dids } = await listGlobalCollectionDids({ collection: ROUTE_COLLECTION, limit: 16 });
+    const perRepo = await Promise.all(
+      dids.slice(0, 12).map(async (did) => {
+        try {
+          const mini = await resolveMiniDoc(did);
+          const listRes = await fetch(
+            `${mini.pdsUrl}/xrpc/com.atproto.repo.listRecords?repo=${encodeURIComponent(did)}&collection=${encodeURIComponent(ROUTE_COLLECTION)}&limit=10`,
+            { signal: AbortSignal.timeout(4000) },
+          );
+          if (!listRes.ok) return [];
+          const listJson = await readJsonBounded<{
+            records?: Array<{ uri: string; value: unknown }>;
+          }>(listRes, 512 * 1024);
+          const handle = await resolveDidHandle(did, mini.handle);
+          const matched: RouteLeaderboardEntry[] = [];
+          for (const rec of listJson.records ?? []) {
+            const validRec = validateRouteRecord(rec.value);
+            if (!validRec || validRec.mapId !== mapId) continue;
+            const check = await verifyProofInWorker(validRec.inputProof);
+            matched.push({
+              uri: rec.uri,
+              did,
+              handle,
+              record: validRec,
+              verified: check.valid ? 'verified' : 'invalid',
+              verifyReason: check.reason,
+            });
+          }
+          return matched;
+        } catch {
+          return [];
+        }
+      }),
     );
-    if (res.ok) {
-      const data = (await res.json()) as { repos?: Array<{ did: string }> };
-      const dids = (data.repos ?? []).map((r) => r.did).slice(0, 12);
 
-      const perRepo = await Promise.all(
-        dids.map(async (did) => {
-          const pds = await resolvePdsEndpoint(did);
-          if (!pds) return [];
-          try {
-            const listRes = await fetch(
-              `${pds}/xrpc/com.atproto.repo.listRecords?repo=${encodeURIComponent(did)}&collection=${encodeURIComponent(ROUTE_COLLECTION)}&limit=10`,
-              { signal: AbortSignal.timeout(4000) },
-            );
-            if (!listRes.ok) return [];
-            const listJson = (await listRes.json()) as {
-              records?: Array<{ uri: string; value: unknown }>;
-            };
-            const handle = await resolveDidHandle(did);
-            const matched: RouteLeaderboardEntry[] = [];
-            for (const rec of listJson.records ?? []) {
-              const validRec = validateRouteRecord(rec.value);
-              if (!validRec || validRec.mapId !== mapId) continue;
-              const check = await verifyProofInWorker(validRec.inputProof);
-              matched.push({
-                uri: rec.uri,
-                did,
-                handle,
-                record: validRec,
-                verified: check.valid ? 'verified' : 'invalid',
-                verifyReason: check.reason,
-              });
-            }
-            return matched;
-          } catch {
-            return [];
-          }
-        }),
-      );
-
-      for (const batch of perRepo) {
-        for (const item of batch) {
-          // Deduplicate if local PB was already published to this exact AT URI
-          if (!entries.some((e) => e.uri === item.uri)) {
-            entries.push(item);
-          }
+    for (const batch of perRepo) {
+      for (const item of batch) {
+        // Deduplicate if local PB was already published to this exact AT URI
+        if (!entries.some((e) => e.uri === item.uri)) {
+          entries.push(item);
         }
       }
     }

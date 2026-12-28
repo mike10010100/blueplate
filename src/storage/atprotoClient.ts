@@ -1,181 +1,74 @@
-import { BrowserOAuthClient, type OAuthSession } from '@atproto/oauth-client-browser';
+import {
+  createSkyMatchRecordAdapter,
+  SkyGameAtprotoClient,
+} from '@mike10010100/skygame-atproto/client';
 import {
   type AtprotoRecordAdapter,
-  DEFAULT_PUBLIC_APPVIEW,
   LobbyBrowser,
   type SkyMatchIdentity,
-  sanitizeAvatarUrl,
-  sanitizeHandle,
 } from '@mike10010100/skymatch';
 
 export const PROD_CLIENT_METADATA_URL =
   'https://blueplate.mike10010100.com/oauth-client-metadata.json';
 
+const APP_PASS_SESSION_KEY = 'blueplate_atproto_pds_session_v1';
+const OAUTH_ACTIVE_KEY = 'blueplate_atproto_oauth_active_v1';
+
 /**
- * Pure Client-Side ATProto OAuth 2.1 + DPoP Adapter bridging Bluesky sign-in
- * directly into `@mike10010100/skymatch` (zero backend custody, automatic loopback on 127.0.0.1).
+ * Pure Client-Side ATProto OAuth 2.1 + DPoP & App Password Adapter built on
+ * `@mike10010100/skygame-atproto/client` and bridged directly into `@mike10010100/skymatch`
+ * (zero backend custody, WebKit IDB recovery, SSRF-guarded PDS resolution, and TTL-cached
+ * follow/follower/blocklist filtering).
  */
-export class BlueplateAtprotoClient implements AtprotoRecordAdapter {
-  private client: BrowserOAuthClient | null = null;
-  private session: OAuthSession | null = null;
-  private identity: SkyMatchIdentity | null = null;
+export class BlueplateAtprotoClient extends SkyGameAtprotoClient implements AtprotoRecordAdapter {
   readonly lobbyBrowser = new LobbyBrowser();
+  private readonly matchAdapter: AtprotoRecordAdapter;
 
-  async init(): Promise<SkyMatchIdentity | null> {
-    if (typeof window === 'undefined') return null;
-    try {
-      const host = window.location.hostname;
-      const isLoopback = host === '127.0.0.1' || host === 'localhost';
-      if (isLoopback) {
-        const port = window.location.port ? `:${window.location.port}` : '';
-        const redirectUri = `http://127.0.0.1${port}/`;
-        const scope = 'atproto transition:generic';
-        const clientId = `http://localhost?redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent(scope)}`;
-        this.client = new BrowserOAuthClient({
-          handleResolver: 'https://bsky.social',
-          clientMetadata: {
-            client_id: clientId,
-            client_name: 'BLUEPLATE (Local Dev)',
-            client_uri: redirectUri,
-            redirect_uris: [redirectUri],
-            scope,
-            grant_types: ['authorization_code', 'refresh_token'],
-            response_types: ['code'],
-            token_endpoint_auth_method: 'none',
-            application_type: 'web',
-            dpop_bound_access_tokens: true,
-          },
-        });
-      } else {
-        this.client = await BrowserOAuthClient.load({
-          clientId: PROD_CLIENT_METADATA_URL,
-          handleResolver: 'https://bsky.social',
-        });
-      }
-
-      const res = await this.client.init();
-      if (res?.session) {
-        this.session = res.session;
-        await this.hydrateProfile(res.session.did);
-      }
-      return this.identity;
-    } catch {
-      return null;
-    }
+  constructor() {
+    super({
+      appPassSessionStorageKey: APP_PASS_SESSION_KEY,
+      oauthActiveStorageKey: OAUTH_ACTIVE_KEY,
+      clientMetadataPath: './oauth-client-metadata.json',
+    });
+    this.matchAdapter = createSkyMatchRecordAdapter(this);
   }
 
   async signIn(rawHandle: string): Promise<void> {
-    if (!this.client) await this.init();
-    if (!this.client) throw new Error('ATProto OAuth client failed to initialize');
-    const clean = sanitizeHandle(rawHandle.replace(/^@/, ''), 64);
-    if (!clean) throw new Error('Enter a valid Bluesky handle (e.g. alice.bsky.social)');
-    await this.client.signIn(clean);
-  }
-
-  async signOut(): Promise<void> {
-    if (this.session) {
-      await this.session.signOut().catch(() => {});
-    }
-    this.session = null;
-    this.identity = null;
+    await this.signInWithOAuth(rawHandle);
   }
 
   getIdentity(): SkyMatchIdentity | null {
-    return this.identity;
+    return this.matchAdapter.getIdentity();
   }
 
-  private async hydrateProfile(did: string): Promise<void> {
-    let handle = did;
-    let displayName: string | undefined;
-    let avatar: string | undefined;
-    try {
-      const res = await fetch(
-        `${DEFAULT_PUBLIC_APPVIEW}/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(did)}`,
-        { signal: AbortSignal.timeout(4500) },
-      );
-      if (res.ok) {
-        const p = (await res.json()) as {
-          handle?: string;
-          displayName?: string;
-          avatar?: string;
-        };
-        if (p.handle) handle = sanitizeHandle(p.handle, 64);
-        if (p.displayName) displayName = sanitizeHandle(p.displayName, 64);
-        avatar = sanitizeAvatarUrl(p.avatar);
-      }
-    } catch {
-      // Keep DID fallback
-    }
-    this.identity = {
-      did,
-      handle,
-      displayName,
-      avatar,
-      pdsUrl: 'https://bsky.social',
-    };
-  }
-
-  async createRecord(
+  createRecord(
     collection: string,
     record: Record<string, unknown>,
   ): Promise<{ uri: string; cid: string; rkey: string }> {
-    if (!this.session || !this.identity) {
-      throw new Error('Sign in with Bluesky first');
-    }
-    const res = await this.session.fetchHandler('/xrpc/com.atproto.repo.createRecord', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        repo: this.identity.did,
-        collection,
-        record: { $type: collection, ...record },
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`PDS createRecord failed (HTTP ${res.status})`);
-    }
-    const data = (await res.json()) as { uri: string; cid: string };
-    const rkey = data.uri.split('/').pop() ?? '';
-    return { uri: data.uri, cid: data.cid, rkey };
+    return this.matchAdapter.createRecord(collection, record);
   }
 
-  async putRecord(
+  putRecord(
     collection: string,
     rkey: string,
     record: Record<string, unknown>,
   ): Promise<{ uri: string; cid: string; rkey: string }> {
-    if (!this.session || !this.identity) {
-      throw new Error('Sign in with Bluesky first');
-    }
-    const res = await this.session.fetchHandler('/xrpc/com.atproto.repo.putRecord', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        repo: this.identity.did,
-        collection,
-        rkey,
-        record: { $type: collection, ...record },
-      }),
-    });
-    if (!res.ok) {
-      throw new Error(`PDS putRecord failed (HTTP ${res.status})`);
-    }
-    const data = (await res.json()) as { uri: string; cid: string };
-    return { uri: data.uri, cid: data.cid, rkey };
+    return this.putCustomRecord(collection, rkey, record);
   }
 
-  async deleteRecord(collection: string, rkey: string): Promise<void> {
-    if (!this.session || !this.identity) return;
-    await this.session
-      .fetchHandler('/xrpc/com.atproto.repo.deleteRecord', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          repo: this.identity.did,
-          collection,
-          rkey,
-        }),
-      })
-      .catch(() => {});
+  deleteRecord(collection: string, rkey: string): Promise<void> {
+    return this.matchAdapter.deleteRecord(collection, rkey);
+  }
+
+  getFollowDids(): Promise<Set<string>> {
+    return this.matchAdapter.getFollowDids?.() ?? Promise.resolve(new Set());
+  }
+
+  getFollowerDids(): Promise<Set<string>> {
+    return this.matchAdapter.getFollowerDids?.() ?? Promise.resolve(new Set());
+  }
+
+  getBlockedDids(): Promise<Set<string>> {
+    return this.matchAdapter.getBlockedDids?.() ?? Promise.resolve(new Set());
   }
 }

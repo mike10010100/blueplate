@@ -1,9 +1,10 @@
 import {
-  DEFAULT_PUBLIC_APPVIEW,
-  DEFAULT_RELAY_URL,
-  parseAtUri,
-  sanitizeHandle,
-} from '@mike10010100/skymatch';
+  fetchPublicProfile,
+  listGlobalCollectionDids,
+  resolveMiniDoc,
+} from '@mike10010100/skygame-atproto/client';
+import { readJsonBounded } from '@mike10010100/skygame-atproto/primitives';
+import { parseAtUri, sanitizeHandle } from '@mike10010100/skymatch';
 import type { BlueplateAtprotoClient } from './atprotoClient';
 
 export const TRIBE_COLLECTION = 'com.mike10010100.blueplate.tribe';
@@ -189,38 +190,23 @@ export async function postTribeScrimChallengeToBluesky(
  */
 export async function fetchCommunityTribes(limit = 16): Promise<CommunityTribe[]> {
   try {
-    const repoRes = await fetch(
-      `${DEFAULT_RELAY_URL}/xrpc/com.atproto.sync.listReposByCollection?collection=${encodeURIComponent(TRIBE_COLLECTION)}&limit=${limit}`,
-      { signal: AbortSignal.timeout(5000) },
-    );
-    if (!repoRes.ok) return [];
-    const repoJson = (await repoRes.json()) as { repos?: Array<{ did: string }> };
-    const dids = (repoJson.repos ?? []).map((r) => r.did).slice(0, limit);
+    const { dids } = await listGlobalCollectionDids({ collection: TRIBE_COLLECTION, limit });
     const out: CommunityTribe[] = [];
 
     await Promise.allSettled(
-      dids.map(async (did) => {
+      dids.slice(0, limit).map(async (did) => {
+        const mini = await resolveMiniDoc(did);
         const listRes = await fetch(
-          `${DEFAULT_PUBLIC_APPVIEW}/xrpc/com.atproto.repo.listRecords?repo=${encodeURIComponent(did)}&collection=${encodeURIComponent(TRIBE_COLLECTION)}&limit=2`,
+          `${mini.pdsUrl}/xrpc/com.atproto.repo.listRecords?repo=${encodeURIComponent(did)}&collection=${encodeURIComponent(TRIBE_COLLECTION)}&limit=2`,
           { signal: AbortSignal.timeout(4500) },
         );
         if (!listRes.ok) return;
-        const listJson = (await listRes.json()) as {
+        const listJson = await readJsonBounded<{
           records?: Array<{ uri: string; value?: Partial<TribeRecord> }>;
-        };
-        let handle = did;
-        try {
-          const profRes = await fetch(
-            `${DEFAULT_PUBLIC_APPVIEW}/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(did)}`,
-            { signal: AbortSignal.timeout(3500) },
-          );
-          if (profRes.ok) {
-            const p = (await profRes.json()) as { handle?: string };
-            if (p.handle) handle = sanitizeHandle(p.handle, 64);
-          }
-        } catch {
-          // keep DID fallback
-        }
+        }>(listRes, 512 * 1024);
+        const prof = await fetchPublicProfile(did);
+        const handle = sanitizeHandle(prof?.handle ?? mini.handle, 64);
+
         for (const rec of listJson.records ?? []) {
           const val = rec.value;
           if (!val?.tag || !val.name) continue;

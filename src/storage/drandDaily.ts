@@ -1,3 +1,4 @@
+import { fetchDailyDrandBeacon } from '@mike10010100/skygame-atproto/drand';
 import { ALL_MAPS } from '../content/maps';
 import type { ArmorClassId, MapId, PackId } from '../sim/types';
 
@@ -13,19 +14,7 @@ export interface DailyRouteChallenge {
   source: 'drand' | 'fallback';
 }
 
-// Public drand quicknet chain (3s verifiable randomness beacon)
-const DRAND_QUICKNET_CHAIN = '52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971';
-const DRAND_GENESIS_SEC = 1692803367;
-const DRAND_PERIOD_SEC = 3;
-
-function fnv1a32(str: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h >>> 0;
-}
+const DAILY_DRAND_CACHE_KEY = 'blueplate_drand_daily_v1';
 
 function buildChallengeFromHex(
   dateKey: string,
@@ -61,43 +50,20 @@ function buildChallengeFromHex(
 }
 
 /**
- * Fetches today's UTC 00:00 public `drand` quicknet beacon so every BLUEPLATE player worldwide
- * gets the exact same verifiable Daily Featured Route without any centralized database!
+ * Fetches today's UTC 00:00 public `drand` Quicknet beacon via `@mike10010100/skygame-atproto/drand`
+ * (3-mirror League of Entropy failover + localStorage cache) so every BLUEPLATE player worldwide
+ * gets the exact same verifiable Daily Featured Route without any centralized database.
  */
 export async function fetchDrandDailyRoute(nowDate = new Date()): Promise<DailyRouteChallenge> {
-  const yyyy = nowDate.getUTCFullYear();
-  const mm = String(nowDate.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(nowDate.getUTCDate()).padStart(2, '0');
-  const dateKey = `${yyyy}-${mm}-${dd}`;
-
-  // Round anchored cleanly to today's 00:00:00 UTC so everyone shares the exact same daily round
-  const midnightUtcSec = Math.floor(
-    Date.UTC(yyyy, nowDate.getUTCMonth(), nowDate.getUTCDate()) / 1000,
+  const beacon = await fetchDailyDrandBeacon({
+    nowMs: nowDate.getTime(),
+    cacheKey: DAILY_DRAND_CACHE_KEY,
+    timeoutMs: 3500,
+  });
+  return buildChallengeFromHex(
+    beacon.dateUtc,
+    beacon.round,
+    beacon.randomness,
+    beacon.anchored ? 'drand' : 'fallback',
   );
-  const targetRound = Math.max(
-    1,
-    Math.floor((midnightUtcSec - DRAND_GENESIS_SEC) / DRAND_PERIOD_SEC),
-  );
-
-  try {
-    const url = `https://api.drand.sh/${DRAND_QUICKNET_CHAIN}/public/${targetRound}`;
-    const res = await fetch(url, { signal: AbortSignal.timeout(3500) });
-    if (res.ok) {
-      const json = (await res.json()) as { round?: number; randomness?: string };
-      if (typeof json.randomness === 'string' && /^[0-9a-f]{16,}$/i.test(json.randomness)) {
-        return buildChallengeFromHex(
-          dateKey,
-          json.round ?? targetRound,
-          json.randomness.toLowerCase(),
-          'drand',
-        );
-      }
-    }
-  } catch {
-    // Offline or blocked network -> clean deterministic UTC-date hash fallback
-  }
-
-  const h1 = fnv1a32(`blueplate-daily:${dateKey}:a`).toString(16).padStart(8, '0');
-  const h2 = fnv1a32(`blueplate-daily:${dateKey}:b`).toString(16).padStart(8, '0');
-  return buildChallengeFromHex(dateKey, targetRound, `${h1}${h2}${h1}${h2}`, 'fallback');
 }

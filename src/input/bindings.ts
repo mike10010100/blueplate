@@ -1,3 +1,26 @@
+import {
+  type ButtonPromptStyle,
+  type GamepadBinding,
+  isValidGamepadBinding,
+  type ResolvedPromptFamily,
+  formatGamepadBinding as skyFormatGamepadBinding,
+} from '@mike10010100/skygame-input/bindings';
+
+export {
+  type ButtonPromptStyle,
+  detectGamepadFamily,
+  detectPressedGamepadBinding,
+  formatKeyCode,
+  type GamepadBinding,
+  gamepadBindingEquals,
+  isGamepadActionPressed,
+  isValidGamepadBinding,
+  type ResolvedPromptFamily,
+  readGamepadActionAnalog,
+  readGamepadBindingValue,
+  resolvePromptFamily,
+} from '@mike10010100/skygame-input/bindings';
+
 export type GameAction =
   | 'ski'
   | 'toggleSki'
@@ -61,10 +84,6 @@ export const GAME_ACTIONS: ReadonlyArray<{
   { id: 'respawn', label: 'QUICK RESPAWN', desc: 'Reset to base spawn pad (Create / View / R)' },
 ];
 
-export type GamepadBinding =
-  { kind: 'button'; index: number } | { kind: 'axis'; index: number; dir: 1 | -1 };
-
-export type ButtonPromptStyle = 'auto' | 'playstation' | 'xbox' | 'nintendo' | 'generic';
 export type GamepadPresetId = 'fps-native' | 'tribes-bumper' | 'triggers-ski' | 'southpaw';
 export type KeyboardPresetId = 'modern-wasd' | 'classic-tribes';
 
@@ -228,18 +247,6 @@ export function cloneBindings(b: ControlBindings): ControlBindings {
   return JSON.parse(JSON.stringify(b)) as ControlBindings;
 }
 
-function isValidGamepadBinding(x: unknown): x is GamepadBinding {
-  if (!x || typeof x !== 'object') return false;
-  const o = x as Record<string, unknown>;
-  if (o.kind === 'button') return typeof o.index === 'number' && o.index >= 0 && o.index <= 31;
-  if (o.kind === 'axis') {
-    return (
-      typeof o.index === 'number' && o.index >= 0 && o.index <= 15 && (o.dir === 1 || o.dir === -1)
-    );
-  }
-  return false;
-}
-
 export function loadControlBindings(): ControlBindings {
   const def = createDefaultBindings();
   if (typeof localStorage === 'undefined') return def;
@@ -323,150 +330,16 @@ export function saveControlBindings(bindings: ControlBindings): void {
   }
 }
 
-export type ResolvedPromptFamily = 'playstation' | 'xbox' | 'nintendo' | 'generic';
-
-export function detectGamepadFamily(padId?: string | null): ResolvedPromptFamily {
-  if (!padId) return 'playstation';
-  const id = padId.toLowerCase();
-  if (/nintendo|switch|pro controller|joy-con|057e/.test(id)) return 'nintendo';
-  if (/xbox|xinput|045e|microsoft/.test(id)) return 'xbox';
-  if (/dualsense|dualshock|054c|playstation|ps5|ps4|wireless controller/.test(id)) {
-    return 'playstation';
-  }
-  return 'generic';
-}
-
-export function resolvePromptFamily(
-  style: ButtonPromptStyle,
-  activePadId?: string | null,
-): ResolvedPromptFamily {
-  if (style !== 'auto') return style;
-  return activePadId ? detectGamepadFamily(activePadId) : 'playstation';
-}
-
 export function formatGamepadBinding(
   binding: GamepadBinding,
   family: ResolvedPromptFamily,
 ): string {
-  if (binding.kind === 'axis') {
-    const axisNames: Record<number, [string, string]> = {
-      0: ['L-STICK ←', 'L-STICK →'],
-      1: ['L-STICK ↑', 'L-STICK ↓'],
-      2: ['R-STICK ←', 'R-STICK →'],
-      3: ['R-STICK ↑', 'R-STICK ↓'],
-    };
-    const named = axisNames[binding.index];
-    if (named) return binding.dir < 0 ? named[0] : named[1];
-    return `AXIS ${binding.index} ${binding.dir < 0 ? '-' : '+'}`;
-  }
-
-  const idx = binding.index;
-  const psNames: Record<number, string> = {
-    0: '✕',
-    1: '○',
-    2: '□',
-    3: '△',
-    4: 'L1',
-    5: 'R1',
-    6: 'L2',
-    7: 'R2',
-    8: 'CREATE',
-    9: 'OPTIONS',
-    10: 'L3',
-    11: 'R3',
-    12: 'D-PAD ↑',
-    13: 'D-PAD ↓',
-    14: 'D-PAD ←',
-    15: 'D-PAD →',
-    16: 'PS',
-    17: 'TOUCHPAD',
-  };
-  const xboxNames: Record<number, string> = {
-    0: 'A',
-    1: 'B',
-    2: 'X',
-    3: 'Y',
-    4: 'LB',
-    5: 'RB',
-    6: 'LT',
-    7: 'RT',
-    8: 'VIEW',
-    9: 'MENU',
-    10: 'LS',
-    11: 'RS',
-    12: 'D-PAD ↑',
-    13: 'D-PAD ↓',
-    14: 'D-PAD ←',
-    15: 'D-PAD →',
-    16: 'XBOX',
-    17: 'SHARE',
-  };
-  const ninNames: Record<number, string> = {
-    0: 'B',
-    1: 'A',
-    2: 'Y',
-    3: 'X',
-    4: 'L',
-    5: 'R',
-    6: 'ZL',
-    7: 'ZR',
-    8: '−',
-    9: '+',
-    10: 'LS',
-    11: 'RS',
-    12: 'D-PAD ↑',
-    13: 'D-PAD ↓',
-    14: 'D-PAD ←',
-    15: 'D-PAD →',
-    16: 'HOME',
-    17: 'CAPTURE',
-  };
-  const map =
-    family === 'playstation'
-      ? psNames
-      : family === 'xbox'
-        ? xboxNames
-        : family === 'nintendo'
-          ? ninNames
-          : null;
-  return map?.[idx] ?? `BTN ${idx}`;
-}
-
-export function formatKeyCode(code: string): string {
-  if (code.startsWith('Key')) return code.slice(3);
-  if (code.startsWith('Digit')) return code.slice(5);
-  const map: Record<string, string> = {
-    ArrowUp: '↑',
-    ArrowDown: '↓',
-    ArrowLeft: '←',
-    ArrowRight: '→',
-    Space: 'SPACE',
-    ShiftLeft: 'L-SHIFT',
-    ShiftRight: 'R-SHIFT',
-    ControlLeft: 'L-CTRL',
-    ControlRight: 'R-CTRL',
-    Escape: 'ESC',
-    Tab: 'TAB',
-  };
-  return map[code] ?? code.toUpperCase();
-}
-
-export function isGamepadActionPressed(
-  pad: Gamepad,
-  bindings: readonly GamepadBinding[],
-  deadzone: number,
-): boolean {
-  for (let i = 0; i < bindings.length; i++) {
-    const b = bindings[i];
-    if (b.kind === 'button') {
-      const btn = pad.buttons[b.index];
-      if (btn && (btn.pressed || btn.value > 0.35)) return true;
-    } else {
-      const rawAxis = (pad.axes[b.index] ?? 0) * b.dir;
-      if (rawAxis > Math.max(0.5, deadzone + 0.25)) return true;
-    }
-  }
-  return false;
+  return skyFormatGamepadBinding(binding, family)
+    .replace(' CROSS', '')
+    .replace(' CIRCLE', '')
+    .replace(' SQUARE', '')
+    .replace(' TRIANGLE', '')
+    .replace('PS BTN', 'PS');
 }
 
 /**

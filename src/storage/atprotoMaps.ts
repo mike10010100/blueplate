@@ -1,9 +1,10 @@
 import {
-  DEFAULT_PUBLIC_APPVIEW,
-  DEFAULT_RELAY_URL,
-  parseAtUri,
-  sanitizeHandle,
-} from '@mike10010100/skymatch';
+  fetchPublicProfile,
+  listGlobalCollectionDids,
+  resolveMiniDoc,
+} from '@mike10010100/skygame-atproto/client';
+import { readJsonBounded } from '@mike10010100/skygame-atproto/primitives';
+import { parseAtUri, sanitizeHandle } from '@mike10010100/skymatch';
 import { FORGE_GRID, type ForgeMapData, type ForgeStructurePlacement } from '../sim/customMap';
 import { base64UrlToBytes, bytesToBase64Url, crc32 } from '../sim/inputProof';
 import type { BiomeKind } from '../sim/types';
@@ -198,47 +199,23 @@ export async function publishCustomMapToPds(
 export async function fetchCommunityCustomMaps(): Promise<CommunityCustomMap[]> {
   const results: CommunityCustomMap[] = [];
   try {
-    const res = await fetch(
-      `${DEFAULT_RELAY_URL}/xrpc/com.atproto.sync.listReposByCollection?collection=${encodeURIComponent(MAP_COLLECTION)}&limit=12`,
-      { signal: AbortSignal.timeout(4000) },
-    );
-    if (!res.ok) return results;
-    const data = (await res.json()) as { repos?: Array<{ did: string }> };
-    const dids = (data.repos ?? []).map((r) => r.did).slice(0, 10);
+    const { dids } = await listGlobalCollectionDids({ collection: MAP_COLLECTION, limit: 12 });
 
     await Promise.all(
-      dids.map(async (did) => {
+      dids.slice(0, 10).map(async (did) => {
         try {
-          const plcRes = await fetch(`https://plc.directory/${encodeURIComponent(did)}`, {
-            signal: AbortSignal.timeout(3500),
-          });
-          if (!plcRes.ok) return;
-          const doc = (await plcRes.json()) as {
-            service?: Array<{ id?: string; type?: string; serviceEndpoint?: string }>;
-          };
-          const pds = doc.service?.find(
-            (s) => s.id === '#atproto_pds' || s.type === 'AtprotoPersonalDataServer',
-          )?.serviceEndpoint;
-          if (!pds?.startsWith('https://')) return;
-
+          const mini = await resolveMiniDoc(did);
           const listRes = await fetch(
-            `${pds}/xrpc/com.atproto.repo.listRecords?repo=${encodeURIComponent(did)}&collection=${encodeURIComponent(MAP_COLLECTION)}&limit=5`,
+            `${mini.pdsUrl}/xrpc/com.atproto.repo.listRecords?repo=${encodeURIComponent(did)}&collection=${encodeURIComponent(MAP_COLLECTION)}&limit=5`,
             { signal: AbortSignal.timeout(4000) },
           );
           if (!listRes.ok) return;
-          const list = (await listRes.json()) as {
+          const list = await readJsonBounded<{
             records?: Array<{ uri: string; value?: Record<string, unknown> }>;
-          };
+          }>(listRes, 512 * 1024);
 
-          let handle = did;
-          const profRes = await fetch(
-            `${DEFAULT_PUBLIC_APPVIEW}/xrpc/app.bsky.actor.getProfile?actor=${encodeURIComponent(did)}`,
-            { signal: AbortSignal.timeout(3000) },
-          ).catch(() => null);
-          if (profRes?.ok) {
-            const p = (await profRes.json()) as { handle?: string };
-            if (p.handle) handle = sanitizeHandle(p.handle, 48);
-          }
+          const prof = await fetchPublicProfile(did);
+          const handle = sanitizeHandle(prof?.handle ?? mini.handle, 48);
 
           for (const rec of list.records ?? []) {
             const v = rec.value;

@@ -1,5 +1,5 @@
 # Headless 120 Hz 16v16 BLUEPLATE Dedicated Server
-# Build from the parent workspace containing `blueplate/` and `skymatch/`:
+# Build from the parent workspace containing `blueplate/` and `skygame/`:
 #   docker build -f blueplate/deploy/Dockerfile.server -t blueplate-server .
 # Run:
 #   docker run -p 8787:8787 -e BLUEPLATE_BOTS_PER_TEAM=16 blueplate-server
@@ -7,10 +7,10 @@
 FROM node:22-alpine AS builder
 WORKDIR /workspace
 
-COPY skymatch/package*.json ./skymatch/
-COPY skymatch/tsconfig.json ./skymatch/
-COPY skymatch/src ./skymatch/src
-RUN cd skymatch && npm ci && npm run build
+COPY skygame/package*.json ./skygame/
+COPY skygame/tsconfig.base.json ./skygame/
+COPY skygame/packages ./skygame/packages
+RUN cd skygame && npm ci && npm run build
 
 COPY blueplate/package*.json ./blueplate/
 COPY blueplate/tsconfig.json ./blueplate/
@@ -28,7 +28,7 @@ ENV BLUEPLATE_MODE=ctf
 ENV BLUEPLATE_MAP=katabatic-spire
 ENV BLUEPLATE_BASE_PLAY=true
 
-COPY --from=builder /workspace/skymatch /workspace/skymatch
+COPY --from=builder /workspace/skygame /workspace/skygame
 COPY --from=builder /workspace/blueplate /workspace/blueplate
 
 EXPOSE 8787

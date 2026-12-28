@@ -1,3 +1,4 @@
+import '@mike10010100/skygame-input/nav.css';
 import './styles/main.css';
 import { parseAtUri } from '@mike10010100/skymatch';
 import { SoundEngine } from './audio/soundEngine';

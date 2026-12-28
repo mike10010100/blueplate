@@ -33,7 +33,7 @@ npm run server
 
 ### Docker
 ```bash
-# From parent directory holding both blueplate/ and skymatch/
+# From parent directory holding both blueplate/ and skygame/
 docker build -f blueplate/deploy/Dockerfile.server -t blueplate-server .
 docker run -d --name blueplate-16v16 -p 8787:8787 \
   -e BLUEPLATE_BOTS_PER_TEAM=16 \

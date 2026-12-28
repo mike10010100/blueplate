@@ -1374,114 +1374,24 @@ dialog::backdrop {
   scroll-margin-bottom: 58px;
 }
 
-body.gamepad-nav-active :focus-visible,
-body.gamepad-nav-active :focus {
-  outline: 3px solid var(--amber);
-  outline-offset: 2px;
-  box-shadow: 0 0 18px rgba(255, 184, 77, 0.55);
+/* Theme tokens for @mike10010100/skygame-input/nav.css */
+:root {
+  --sky-focus-color: var(--amber);
+  --sky-focus-glow: rgba(255, 184, 77, 0.55);
+  --sky-edit-color: var(--cyan);
+  --sky-edit-glow: rgba(56, 232, 255, 0.85);
+  --sky-edit-bg: rgba(56, 232, 255, 0.16);
+  --sky-bar-bg: rgba(6, 15, 28, 0.94);
+  --sky-popup-bg: rgba(5, 14, 28, 0.97);
+  --sky-text-color: var(--text-main);
+  --sky-text-dim: var(--text-dim);
+  --sky-check-color: var(--emerald);
+  --sky-font-mono: var(--font-mono);
 }
 
-body.gamepad-nav-active .gp-editing,
-body.gamepad-nav-active .gp-editing:focus {
-  outline: 3px solid var(--cyan);
-  outline-offset: 3px;
-  box-shadow: 0 0 24px rgba(56, 232, 255, 0.85);
-  background: rgba(56, 232, 255, 0.16);
-}
-
-.gamepad-hint-bar {
-  position: fixed;
-  inset: auto auto 14px 50%;
-  transform: translateX(-50%);
-  margin: 0;
-  padding: 7px 16px;
-  border-radius: 999px;
-  background: rgba(6, 15, 28, 0.94);
-  border: 1px solid rgba(255, 184, 77, 0.65);
-  color: var(--text-main);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  pointer-events: none;
-  z-index: 9999;
-}
-
-.gamepad-hint-bar.hidden {
+.gamepad-hint-bar[popover]:not(:popover-open),
+.gamepad-select-popup[popover]:not(:popover-open) {
   display: none;
-}
-
-body.gamepad-editing-control .gamepad-hint-bar {
-  border-color: rgba(56, 232, 255, 0.85);
-  box-shadow: 0 0 20px rgba(56, 232, 255, 0.35);
-}
-
-.gamepad-select-popup {
-  position: fixed;
-  margin: 0;
-  padding: 6px;
-  border-radius: 10px;
-  background: rgba(5, 14, 28, 0.97);
-  border: 2px solid var(--cyan);
-  box-shadow:
-    0 14px 36px rgba(0, 0, 0, 0.72),
-    0 0 22px rgba(56, 232, 255, 0.38);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  overflow-y: auto;
-  z-index: 10000;
-}
-
-.gamepad-select-popup.hidden {
-  display: none;
-}
-
-.gsp-option {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  width: 100%;
-  text-align: left;
-  padding: 7px 10px;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-main);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.gsp-option.active {
-  background: rgba(56, 232, 255, 0.24);
-  border-color: var(--cyan);
-  color: #ffffff;
-  font-weight: 800;
-  box-shadow: 0 0 12px rgba(56, 232, 255, 0.35);
-}
-
-.gsp-opt-badge {
-  color: var(--emerald);
-  font-size: 11px;
-  font-weight: 900;
-}
-
-.gamepad-hint-bar kbd {
-  background: rgba(56, 232, 255, 0.2);
-  border: 1px solid rgba(56, 232, 255, 0.55);
-  border-radius: 4px;
-  padding: 2px 6px;
-  color: #ffffff;
-}
-
-.ghb-sep {
-  color: var(--text-dim);
 }
 
 /* ==================== PHASE 3: MULTI-MAP, RABBIT & TIME TRIAL HUD ==================== */

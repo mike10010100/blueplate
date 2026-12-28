@@ -2,6 +2,9 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   base: './',
+  resolve: {
+    dedupe: ['@atproto/oauth-client-browser'],
+  },
   server: {
     host: true,
     port: 5173,
@@ -12,9 +15,16 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          three: ['three'],
-          atproto: ['@atproto/oauth-client-browser'],
+        manualChunks(id) {
+          if (id.includes('node_modules/three/')) return 'three';
+          if (
+            id.includes('@atproto/') ||
+            id.includes('node_modules/jose/') ||
+            id.includes('node_modules/multiformats/')
+          ) {
+            return 'atproto';
+          }
+          return undefined;
         },
       },
     },

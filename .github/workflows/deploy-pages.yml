@@ -23,19 +23,19 @@ jobs:
         with:
           path: blueplate
 
-      - name: Checkout skymatch
+      - name: Checkout skygame
         uses: actions/checkout@v4
         with:
-          repository: mike10010100/skymatch
-          path: skymatch
+          repository: mike10010100/skygame
+          path: skygame
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Build skymatch SDK
-        working-directory: skymatch
+      - name: Build skygame SDKs
+        working-directory: skygame
         run: npm ci && npm run build
 
       - name: Install & build blueplate static bundle

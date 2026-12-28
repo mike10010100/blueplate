@@ -2539,11 +2539,11 @@ export class HudController {
         </div>
 
         <div class="modal-tabs" role="tablist">
-          <button type="button" class="btn${this.activeTab === 'play' ? ' selected' : ''}" data-menu-tab="play" data-focus-id="tab-play">PLAY &amp; LOADOUT</button>
-          <button type="button" class="btn${this.activeTab === 'multiplayer' ? ' selected' : ''}" data-menu-tab="multiplayer" data-focus-id="tab-multiplayer">MULTIPLAYER${this.netStatus.role !== 'idle' ? ' ●' : ''}</button>
-          <button type="button" class="btn${this.activeTab === 'forge' ? ' selected' : ''}" data-menu-tab="forge" data-focus-id="tab-forge">MAP FORGE</button>
-          <button type="button" class="btn${this.activeTab === 'controller' ? ' selected' : ''}" data-menu-tab="controller" data-focus-id="tab-controller">CONTROLLER</button>
-          <button type="button" class="btn${this.activeTab === 'atproto' ? ' selected' : ''}" data-menu-tab="atproto" data-focus-id="tab-atproto">ATPROTO</button>
+          <button type="button" role="tab" aria-selected="${this.activeTab === 'play' ? 'true' : 'false'}" class="btn${this.activeTab === 'play' ? ' selected' : ''}" data-menu-tab="play" data-focus-id="tab-play">PLAY &amp; LOADOUT</button>
+          <button type="button" role="tab" aria-selected="${this.activeTab === 'multiplayer' ? 'true' : 'false'}" class="btn${this.activeTab === 'multiplayer' ? ' selected' : ''}" data-menu-tab="multiplayer" data-focus-id="tab-multiplayer">MULTIPLAYER${this.netStatus.role !== 'idle' ? ' ●' : ''}</button>
+          <button type="button" role="tab" aria-selected="${this.activeTab === 'forge' ? 'true' : 'false'}" class="btn${this.activeTab === 'forge' ? ' selected' : ''}" data-menu-tab="forge" data-focus-id="tab-forge">MAP FORGE</button>
+          <button type="button" role="tab" aria-selected="${this.activeTab === 'controller' ? 'true' : 'false'}" class="btn${this.activeTab === 'controller' ? ' selected' : ''}" data-menu-tab="controller" data-focus-id="tab-controller">CONTROLLER</button>
+          <button type="button" role="tab" aria-selected="${this.activeTab === 'atproto' ? 'true' : 'false'}" class="btn${this.activeTab === 'atproto' ? ' selected' : ''}" data-menu-tab="atproto" data-focus-id="tab-atproto">ATPROTO</button>
         </div>
 
         ${
