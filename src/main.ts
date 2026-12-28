@@ -2,12 +2,13 @@ import './styles/main.css';
 import { parseAtUri } from '@mike10010100/skymatch';
 import { SoundEngine } from './audio/soundEngine';
 import { ARMOR_CLASSES } from './content/loadouts';
-import { getMapById } from './content/maps';
+import { getMapById, setActiveCustomMap } from './content/maps';
 import { GamepadUiNavigator } from './input/gamepadNav';
 import { HapticsEngine } from './input/haptics';
 import { InputManager } from './input/inputManager';
 import { BlueplateNetSession, type NetStatusView } from './net/netSession';
 import { BlueplateRenderer } from './render/renderer';
+import { buildMapDefinitionFromForge, type ForgeMapData } from './sim/customMap';
 import { clamp, dist3, forwardFromYawPitch, len3, MS_TO_KMH, SIM_DT } from './sim/detMath';
 import { verifyProofInWorker } from './sim/replayVerifyWorker';
 import {
@@ -16,9 +17,16 @@ import {
   TimeTrialController,
   type TimeTrialRunSummary,
 } from './sim/timeTrial';
-import type { GameModeId, MapDefinition, MapId } from './sim/types';
+import type { GameModeId, MapDefinition, MapId, VehicleKind } from './sim/types';
 import { GameWorld } from './sim/world';
 import { BlueplateAtprotoClient } from './storage/atprotoClient';
+import {
+  decodeForgeMapBPM1,
+  fetchCommunityCustomMaps,
+  loadLocalForgeMap,
+  publishCustomMapToPds,
+  saveLocalForgeMap,
+} from './storage/atprotoMaps';
 import {
   extractGhostUriFromLocationHash,
   fetchGhostByAtUri,
@@ -55,6 +63,7 @@ let currentSelection: MenuSelection = {
   weapons: ['light_spinfusor', 'chaingun'],
   thirdPerson: false,
   muted: false,
+  basePlayEnabled: true,
 };
 
 let currentMap: MapDefinition = getMapById(currentSelection.mapId);
@@ -94,6 +103,7 @@ function createWorldFromSelection(
       humanClass: sel.armorClass,
       humanPack: sel.pack,
       humanWeapons: sel.weapons,
+      basePlayEnabled: sel.basePlayEnabled,
     },
     map,
   );
@@ -189,11 +199,12 @@ function startFreshMatch(opts?: {
   dailySeed?: string;
   dailyLabel?: string;
   preserveGhost?: boolean;
+  forceReloadMap?: boolean;
 }): void {
   const map = getMapById(currentSelection.mapId);
-  if (map.id !== currentMap.id) {
+  if (opts?.forceReloadMap || map.id !== currentMap.id || map.id === 'custom') {
     currentMap = map;
-    renderer.loadMap(map);
+    renderer.loadMap(map, Boolean(opts?.forceReloadMap || map.id === 'custom'));
   }
   const handle = atproto.getIdentity()?.handle ?? 'YOU';
   const seed = opts?.seed ?? 20261227;
@@ -377,7 +388,9 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
   onApplyAndPlay: (sel, restartMatch) => {
     const mapChanged = sel.mapId !== currentSelection.mapId;
     const modeChanged =
-      sel.mode !== currentSelection.mode || sel.botDifficulty !== currentSelection.botDifficulty;
+      sel.mode !== currentSelection.mode ||
+      sel.botDifficulty !== currentSelection.botDifficulty ||
+      sel.basePlayEnabled !== currentSelection.basePlayEnabled;
     currentSelection = { ...sel, weapons: [...sel.weapons] };
     renderer.thirdPerson = sel.thirdPerson;
     sound.setMuted(sel.muted);
@@ -559,6 +572,34 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
       // Ignore corrupt ghost
     }
   },
+  onTestForgeMap: (data: ForgeMapData) => {
+    const built = buildMapDefinitionFromForge(data);
+    setActiveCustomMap(built);
+    void saveLocalForgeMap(data);
+    currentSelection = {
+      ...currentSelection,
+      mapId: 'custom',
+      mode: currentSelection.mode === 'timetrial' ? 'ctf' : currentSelection.mode,
+    };
+    hud.syncSelection(currentSelection);
+    hud.closeMenu();
+    input.setMenuOpen(false);
+    startFreshMatch({ forceReloadMap: true });
+    input.requestPointerLock();
+  },
+  onExportForgeMap: async (data: ForgeMapData) => {
+    return saveLocalForgeMap(data);
+  },
+  onImportForgeMap: async (bpmCode: string) => {
+    return decodeForgeMapBPM1(bpmCode);
+  },
+  onPublishForgeMap: async (data: ForgeMapData) => {
+    const res = await publishCustomMapToPds(atproto, data);
+    return res.uri;
+  },
+  onScanCommunityMaps: async () => {
+    return fetchCommunityCustomMaps();
+  },
   getBindings: () => input.getBindings(),
   onUpdateBindings: (next) => input.setBindings(next),
   onCaptureStateChange: (capturing) => {
@@ -634,6 +675,10 @@ void fetchDrandDailyRoute().then((daily) => {
   hud.setDailyRoute(daily);
 });
 
+void loadLocalForgeMap().then((saved) => {
+  if (saved) hud.setForgeMapData(saved);
+});
+
 const deepLinkGhostUri = extractGhostUriFromLocationHash(window.location.hash);
 if (deepLinkGhostUri) {
   void fetchGhostByAtUri(deepLinkGhostUri).then((loaded) => {
@@ -686,12 +731,18 @@ declare global {
         rabbitHolderId: number | null;
         timeTrialPhase: string | null;
         timeTrialMs: number;
+        vehicleKind: VehicleKind | null;
+        baseObjectCount: number;
+        vehicleCount: number;
+        teamPower: [boolean, boolean];
         net: NetStatusView;
       };
       selectMap: (mapId: MapId) => void;
       startMode: (mode: GameModeId) => void;
       triggerVgsShazbot: () => void;
       stageCombatTargetInFront?: () => void;
+      mountVehicleByKind: (kind: VehicleKind) => boolean;
+      teleportToBasePad: () => void;
       p2p: {
         createManualOffer: () => Promise<string>;
         acceptManualAnswer: (code: string) => Promise<void>;
@@ -731,6 +782,13 @@ window.__BLUEPLATE__ = {
       rabbitHolderId: world.rabbitHolderId,
       timeTrialPhase: timeTrial?.phase ?? null,
       timeTrialMs: timeTrial?.elapsedMs ?? 0,
+      vehicleKind:
+        h.vehicleId != null
+          ? (world.vehicles.find((v) => v.id === h.vehicleId)?.kind ?? null)
+          : null,
+      baseObjectCount: world.baseObjects.length,
+      vehicleCount: world.vehicles.length,
+      teamPower: [...world.teamPower] as [boolean, boolean],
       net: net.getStatus(),
     };
   },
@@ -747,6 +805,35 @@ window.__BLUEPLATE__ = {
     input.setMenuOpen(false);
   },
   triggerVgsShazbot: () => triggerQuickVgs('VGS'),
+  mountVehicleByKind: (kind: VehicleKind) => {
+    const h = world.getHuman();
+    const v = world.vehicles.find((vh) => vh.alive && vh.team === h.team && vh.kind === kind);
+    if (!v) return false;
+    if (h.vehicleId != null) {
+      const old = world.vehicles.find((vh) => vh.id === h.vehicleId);
+      if (old && old.driverId === h.id) old.driverId = null;
+    }
+    v.driverId = h.id;
+    h.vehicleId = v.id;
+    h.pos = { ...v.pos };
+    h.yaw = v.yaw;
+    input.setLookAngles(v.yaw, -0.02);
+    return true;
+  },
+  teleportToBasePad: () => {
+    const h = world.getHuman();
+    const vpad = world.baseObjects.find((o) => o.team === h.team && o.kind === 'vpad');
+    if (!vpad) return;
+    const camX = vpad.pos.x + 18;
+    const camZ = vpad.pos.z - 22;
+    const camY = Math.max(world.map.heightAt(camX, camZ) + 4.5, vpad.pos.y + 6.5);
+    h.pos = { x: camX, y: camY, z: camZ };
+    h.vel = { x: 0, y: 0, z: 0 };
+    const lookYaw = Math.atan2(-(vpad.pos.x - h.pos.x), -(vpad.pos.z - h.pos.z));
+    h.yaw = lookYaw;
+    h.pitch = -0.18;
+    input.setLookAngles(lookYaw, -0.18);
+  },
   stageCombatTargetInFront: () => {
     const h = world.getHuman();
     const enemy = world.players.find(
@@ -968,6 +1055,12 @@ function dispatchSoundEvents(
     } else if (ev.type === 'flag_cap') {
       sound.playFlagEvent('cap');
     } else if (ev.type === 'flag_return') {
+      sound.playFlagEvent('return');
+    } else if (ev.type === 'resupply' && ev.actorId === h.id) {
+      sound.playBluePlateChime();
+    } else if (ev.type === 'base_destroyed' || ev.type === 'vehicle_destroyed') {
+      sound.playExplosion(0.95, 16);
+    } else if (ev.type === 'base_repaired') {
       sound.playFlagEvent('return');
     }
   }

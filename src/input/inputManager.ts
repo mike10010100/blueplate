@@ -384,6 +384,17 @@ export class InputManager {
       packActivate: !this.menuOpen && this.pendingPack,
       weaponSlot: this.weaponSlot,
       throwFlag: !this.menuOpen && this.pendingThrowFlag,
+      interact:
+        !this.menuOpen &&
+        (this.keys.has('KeyE') ||
+          Boolean(
+            pad &&
+              isGamepadActionPressed(
+                pad,
+                this.bindings.gamepad.pack,
+                this.bindings.gamepadDeadzone,
+              ),
+          )),
     };
 
     this.pendingJump = false;

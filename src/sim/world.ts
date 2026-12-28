@@ -1,5 +1,6 @@
 import { ARMOR_CLASSES, GRENADES, getEffectiveMaxEnergy } from '../content/loadouts';
 import { computeBotInput } from './ai';
+import { buildBaseObjectsForMap, stepBaseObjects } from './baseObjects';
 import {
   type CombatContext,
   dropPlayerFlag,
@@ -15,6 +16,7 @@ import { stepPlayerMovement } from './movement';
 import { KATABATIC_SPIRE } from './terrain';
 import type {
   ArmorClassId,
+  BaseObjectState,
   BotDifficulty,
   BotRole,
   FlagState,
@@ -27,9 +29,11 @@ import type {
   SimEvent,
   TargetDrone,
   TeamId,
+  VehicleState,
   WeaponId,
 } from './types';
 import { neutralInput } from './types';
+import { buildVehiclesForMap, stepVehicles, tryTogglePlayerVehicle } from './vehicles';
 
 export interface WorldConfig {
   mode: GameModeId;
@@ -41,6 +45,7 @@ export interface WorldConfig {
   humanPack?: PackId;
   humanWeapons?: [WeaponId, WeaponId];
   inheritanceOverride?: number;
+  basePlayEnabled?: boolean;
 }
 
 const BOT_NAMES: Record<TeamId, string[]> = {
@@ -67,6 +72,9 @@ export class GameWorld {
   projectiles: ProjectileState[] = [];
   flags: [FlagState, FlagState];
   drones: TargetDrone[] = [];
+  baseObjects: BaseObjectState[] = [];
+  vehicles: VehicleState[] = [];
+  teamPower: [boolean, boolean] = [true, true];
   teamScores: [number, number] = [0, 0];
   scoreLimit = 5;
   matchWinner: TeamId | null = null;
@@ -76,6 +84,7 @@ export class GameWorld {
 
   private nextProjId = 1;
   private nextPlayerId = 1;
+  private prevInteractByPlayer = new Map<number, boolean>();
   localHumanId = 1;
 
   constructor(config: Partial<WorldConfig> = {}, map: MapDefinition = KATABATIC_SPIRE) {
@@ -90,6 +99,7 @@ export class GameWorld {
       humanPack: config.humanPack,
       humanWeapons: config.humanWeapons,
       inheritanceOverride: config.inheritanceOverride,
+      basePlayEnabled: config.basePlayEnabled ?? (config.mode === 'ctf' || config.mode === 'tdm'),
     };
     this.rng = new DetRng(this.config.seed);
     this.scoreLimit =
@@ -128,10 +138,22 @@ export class GameWorld {
     this.players = [];
     this.projectiles = [];
     this.drones = [];
+    this.baseObjects = [];
+    this.vehicles = [];
+    this.teamPower = [true, true];
     this.teamScores = [0, 0];
     this.matchWinner = null;
     this.rabbitHolderId = null;
     this.rabbitWinnerHandle = null;
+    this.prevInteractByPlayer.clear();
+
+    if (
+      this.config.basePlayEnabled &&
+      (this.config.mode === 'ctf' || this.config.mode === 'tdm' || this.config.mode === 'sandbox')
+    ) {
+      this.baseObjects = buildBaseObjectsForMap(this.map);
+      this.vehicles = buildVehiclesForMap(this.map, this.baseObjects);
+    }
 
     const honorWeapons = (cls: ArmorClassId): [WeaponId, WeaponId] =>
       cls === 'heavy'
@@ -285,6 +307,8 @@ export class GameWorld {
       alive: true,
       respawnTimer: 0,
       carryingFlagTeam: null,
+      vehicleId: null,
+      lastResupplySec: -999,
       kills: 0,
       deaths: 0,
       bluePlates: 0,
@@ -441,6 +465,11 @@ export class GameWorld {
     p.alive = true;
     p.respawnTimer = 0;
     p.carryingFlagTeam = null;
+    if (p.vehicleId != null) {
+      const oldV = this.vehicles.find((vh) => vh.id === p.vehicleId);
+      if (oldV && oldV.driverId === p.id) oldV.driverId = null;
+      p.vehicleId = null;
+    }
     p.botWaypointIdx = 0;
     p.botRouteIdx = Math.floor(this.rng.next() * this.map.capRoutes[p.team].length);
   }
@@ -460,6 +489,8 @@ export class GameWorld {
       projectiles: this.projectiles,
       flags: this.flags,
       drones: this.drones,
+      baseObjects: this.baseObjects,
+      vehicles: this.vehicles,
       events: frameEvents,
       timeSec: this.timeSec,
       freeForAll: this.config.mode === 'rabbit',
@@ -472,6 +503,11 @@ export class GameWorld {
         victim.respawnTimer = this.config.mode === 'arena' ? 2.2 : 3.2;
         if (victim.carryingFlagTeam !== null) {
           dropPlayerFlag(victim, ctx, wasRabbit ? 14 : 4);
+        }
+        if (victim.vehicleId != null) {
+          const oldV = this.vehicles.find((vh) => vh.id === victim.vehicleId);
+          if (oldV && oldV.driverId === victim.id) oldV.driverId = null;
+          victim.vehicleId = null;
         }
         if (killer) {
           killer.kills++;
@@ -499,7 +535,8 @@ export class GameWorld {
       },
     };
 
-    // 1. Step all players (human + skiing AI bots)
+    // 1. Step all players (human + skiing AI bots) & collect active inputs for vehicles/base repair
+    const activeInputsByPlayer = new Map<number, PlayerInput>();
     for (let i = 0; i < this.players.length; i++) {
       const p = this.players[i];
       if (!p.alive) {
@@ -538,17 +575,32 @@ export class GameWorld {
                 dt,
               );
 
+      activeInputsByPlayer.set(p.id, input);
+
+      // Rising-edge Interact [E] -> Mount / Dismount nearest Tribes 2 Vehicle!
+      const curInteract = Boolean(input.interact);
+      const prevInteract = this.prevInteractByPlayer.get(p.id) ?? false;
+      this.prevInteractByPlayer.set(p.id, curInteract);
+      if (curInteract && !prevInteract && this.vehicles.length > 0) {
+        tryTogglePlayerVehicle(p, this.vehicles, ctx);
+      }
+
+      // Flag throw / midair pass!
+      if (input.throwFlag && p.carryingFlagTeam !== null) {
+        dropPlayerFlag(p, ctx, 24);
+      }
+
+      // Skip on-foot movement/weapons while piloting a vehicle (handled by stepVehicles!)
+      if (p.vehicleId != null) {
+        continue;
+      }
+
       // Weapon slot switch
       p.activeSlot = input.weaponSlot;
 
       // Shield toggle edge handling (only toggle for human via explicit input; bots manage directly)
       if (p.isHuman && input.packActivate && p.pack === 'shield') {
         p.shieldActive = !p.shieldActive;
-      }
-
-      // Flag throw / midair pass!
-      if (input.throwFlag && p.carryingFlagTeam !== null) {
-        dropPlayerFlag(p, ctx, 24);
       }
 
       stepPlayerMovement(p, input, this.map, dt, this.timeSec, frameEvents);
@@ -559,6 +611,30 @@ export class GameWorld {
       if (input.grenade) {
         throwGrenade(p, ctx);
       }
+    }
+
+    // 1.5 Step Tribes 2 Base Infrastructure (Generators, Turrets, Sensors, Inventory Pads) & Vehicles!
+    if (this.baseObjects.length > 0) {
+      stepBaseObjects(
+        dt,
+        this.baseObjects,
+        this.teamPower,
+        this.players,
+        this.vehicles,
+        activeInputsByPlayer,
+        ctx,
+      );
+    }
+    if (this.vehicles.length > 0) {
+      stepVehicles(
+        dt,
+        this.vehicles,
+        this.players,
+        activeInputsByPlayer,
+        this.teamPower,
+        this.map,
+        ctx,
+      );
     }
 
     // 2. Step floating practice drones

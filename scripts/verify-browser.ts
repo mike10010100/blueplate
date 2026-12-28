@@ -150,6 +150,14 @@ async function main(): Promise<void> {
         await page.screenshot({ path: path.join(shotDir, 'playtest-multiplayer.png') });
       }
 
+      // Press R1 -> MAP FORGE tab!
+      await tapVirtualButton(page, 5);
+      await page.waitForSelector('[data-focus-id="btn-forge-test"]', { timeout: 5000 });
+      await page.waitForSelector('#bp-forge-canvas', { timeout: 5000 });
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-mapforge.png') });
+      }
+
       // Press R1 -> CONTROLLER tab via controller only!
       await tapVirtualButton(page, 5);
       await page.waitForSelector('button[data-demo-cue="spinfusor"]', { timeout: 5000 });
@@ -358,6 +366,71 @@ async function main(): Promise<void> {
         await page.screenshot({ path: path.join(shotDir, 'playtest-atproto.png') });
       }
 
+      // ==================== SCENE 9: TRIBES 2 BASE PLAY & VEHICLE LAUNCH PAD ====================
+      await page.evaluate(() => {
+        window.__BLUEPLATE__?.selectMap('katabatic-spire');
+        window.__BLUEPLATE__?.startMode('ctf');
+        window.__BLUEPLATE__?.teleportToBasePad?.();
+      });
+      await waitFrames(page, 8);
+      const stateBase = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      if (
+        stateBase?.baseObjectCount !== 12 ||
+        stateBase.vehicleCount !== 6 ||
+        !stateBase.teamPower[0] ||
+        !stateBase.teamPower[1]
+      ) {
+        throw new Error(`Phase 5 Base Play state check failed: ${JSON.stringify(stateBase)}`);
+      }
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-baseplay.png') });
+      }
+
+      // ==================== SCENE 10: SHRIKE VTOL AERIAL FLIGHT & CHASE CAMERA ====================
+      const mountedShrike = await page.evaluate(
+        () => window.__BLUEPLATE__?.mountVehicleByKind?.('shrike') ?? false,
+      );
+      if (!mountedShrike) {
+        throw new Error('Failed to mount Diamond Sword Shrike VTOL!');
+      }
+      // Pitch gently upward, climb + accelerate into Katabatic valley & fire wing cannons!
+      await setVirtualDualSense(page, [0, -1.0, 0, -0.18], [6, 7]);
+      await waitFrames(page, 22);
+      const stateShrike = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      const promptText = await page.locator('#bp-interact-prompt').innerText();
+      if (stateShrike?.vehicleKind !== 'shrike' || !promptText.includes('SHRIKE')) {
+        throw new Error(
+          `Shrike VTOL flight check failed: state=${JSON.stringify(stateShrike)} prompt="${promptText}"`,
+        );
+      }
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-shrike.png') });
+      }
+
+      // ==================== SCENE 11: IN-BROWSER MAP FORGE -> LIVE 3D VOLCANIC HALFPIPE ====================
+      await setVirtualDualSense(page, [0, 0, 0, 0], []);
+      await page.keyboard.press('Tab');
+      await page.waitForSelector('dialog#blueplate-menu[open]', { timeout: 5000 });
+      await page.click('[data-focus-id="tab-forge"]');
+      await page.waitForSelector('[data-forge-test]', { timeout: 5000 });
+      await page.click('[data-forge-preset="grand-halfpipe"]');
+      await page.click('[data-forge-biome="volcanic"]');
+      await page.click('[data-forge-export]');
+      await page.waitForTimeout(150);
+      const bpmExportVal = await page.locator('#bp-forge-code-in').inputValue();
+      if (!bpmExportVal.startsWith('BPM1:')) {
+        throw new Error(`Map Forge BPM1 export failed! got="${bpmExportVal}"`);
+      }
+      await page.click('[data-forge-test]');
+      await waitFrames(page, 10);
+      const stateForged = await page.evaluate(() => window.__BLUEPLATE__?.getState());
+      if (stateForged?.mapId !== 'custom' || stateForged.menuOpen) {
+        throw new Error(`Forged custom map 3D launch failed: ${JSON.stringify(stateForged)}`);
+      }
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-forged-live.png') });
+      }
+
       // Verify canvas rendered properly
       const canvasBox = await page.locator('#game-canvas').boundingBox();
       if (!canvasBox || canvasBox.width < 1000 || canvasBox.height < 600) {
@@ -369,7 +442,7 @@ async function main(): Promise<void> {
       }
 
       console.log(
-        `✓ Multi-Scene & Multi-Biome Live Chromium Playtest PASSED! peak=${state3p.topSpeedKmh} km/h, rabbit=${stateRabbit.mapId}(8P), timetrial=${ttRunning.mapId}(${ttRunning.timeTrialMs}ms), VGS="Shazbot!"`,
+        `✓ Multi-Scene, Multi-Biome & Phase 5 Live Chromium Playtest PASSED! peak=${state3p.topSpeedKmh} km/h, baseObjs=${stateBase.baseObjectCount}, vehicles=${stateBase.vehicleCount}, shrike=FLYING, bpm1Len=${bpmExportVal.length}, forged=${stateForged.mapId}`,
       );
     } finally {
       await browser.close();

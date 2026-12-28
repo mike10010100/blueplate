@@ -1,0 +1,41 @@
+{
+  "lexicon": 1,
+  "id": "com.mike10010100.blueplate.map",
+  "description": "A user-created BLUEPLATE Map Forge arena stored on the creator's ATProto Personal Data Server (PDS). Contains a compact BPM1: smooth Catmull-Rom heightfield, biome theme, and custom structures playable in solo skirmish, Time Trials, and SkyMatch multiplayer lobbies.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "Custom forged arena map record.",
+      "key": "tid",
+      "record": {
+        "type": "object",
+        "required": ["title", "biome", "bpmCode", "createdAt"],
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "biome": {
+            "type": "string",
+            "knownValues": ["alpine", "canyon", "ocean", "highlands", "volcanic"],
+            "maxLength": 24
+          },
+          "bpmCode": {
+            "type": "string",
+            "description": "Compact deflate-raw + CRC32 custom map payload prefixed with BPM1:",
+            "maxLength": 16384
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "datetime"
+          }
+        }
+      }
+    }
+  }
+}

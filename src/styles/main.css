@@ -1776,3 +1776,91 @@ body.gamepad-nav-active :focus {
   background: rgba(255, 255, 255, 0.08);
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
+
+/* ==================== PHASE 5: VEHICLES, BASE PLAY & MAP FORGE ==================== */
+
+.iff-base-tag {
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: rgba(6, 18, 32, 0.82);
+  border: 1px solid rgba(56, 232, 255, 0.55);
+  color: #d6f8ff;
+}
+
+.iff-veh-tag {
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(6, 24, 18, 0.86);
+  border: 1.5px solid var(--emerald);
+  color: #e6fff2;
+  box-shadow: 0 0 12px rgba(68, 242, 142, 0.45);
+}
+
+.interact-prompt {
+  position: fixed;
+  bottom: 146px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 16px;
+  border-radius: 999px;
+  background: rgba(6, 16, 30, 0.9);
+  border: 1.5px solid var(--emerald);
+  color: #e8fff4;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  box-shadow: 0 0 18px rgba(68, 242, 142, 0.4);
+  z-index: 14;
+}
+
+.interact-prompt.show {
+  display: inline-flex;
+}
+
+.interact-prompt.vehicle-active {
+  border-color: var(--amber);
+  color: #fff6dc;
+  box-shadow: 0 0 18px rgba(255, 184, 77, 0.35);
+}
+
+.forge-layout {
+  display: grid;
+  grid-template-columns: 296px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.forge-canvas-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.forge-canvas {
+  width: 280px;
+  height: 280px;
+  border-radius: 10px;
+  border: 1.5px solid rgba(56, 232, 255, 0.5);
+  cursor: crosshair;
+  touch-action: none;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+}
+
+.forge-legend {
+  display: flex;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+}

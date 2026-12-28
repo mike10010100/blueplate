@@ -622,7 +622,7 @@ export const ALL_MAPS: readonly MapDefinition[] = [
   CRUCIBLE_BOWL,
 ];
 
-export const MAPS_BY_ID: Record<MapId, MapDefinition> = {
+export const MAPS_BY_ID: Record<Exclude<MapId, 'custom'>, MapDefinition> = {
   'katabatic-spire': KATABATIC_SPIRE,
   'sunburst-canyon': SUNBURST_CANYON,
   'crossfire-platforms': CROSSFIRE_PLATFORMS,
@@ -630,6 +630,19 @@ export const MAPS_BY_ID: Record<MapId, MapDefinition> = {
   'crucible-bowl': CRUCIBLE_BOWL,
 };
 
+let activeCustomMap: MapDefinition | null = null;
+
+export function setActiveCustomMap(map: MapDefinition | null): void {
+  activeCustomMap = map;
+}
+
+export function getActiveCustomMap(): MapDefinition | null {
+  return activeCustomMap;
+}
+
 export function getMapById(id: string): MapDefinition {
+  if (id === 'custom') {
+    return activeCustomMap ?? KATABATIC_SPIRE;
+  }
   return (MAPS_BY_ID as Record<string, MapDefinition>)[id] ?? KATABATIC_SPIRE;
 }

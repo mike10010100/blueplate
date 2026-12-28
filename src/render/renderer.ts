@@ -11,6 +11,7 @@ import type {
   TeamId,
   WeaponId,
 } from '../sim/types';
+import { VEHICLE_SPECS } from '../sim/vehicles';
 import type { GameWorld } from '../sim/world';
 import {
   buildPlayerVisualRig,
@@ -19,11 +20,27 @@ import {
   syncViewmodelWeaponStyle,
   type ViewmodelRig,
 } from './models';
+import {
+  type BaseObjectVisual,
+  buildBaseObjectVisual,
+  buildVehicleVisual,
+  type VehicleVisual,
+} from './sandboxMeshes';
 
 export interface TacticalScreenMarker {
   id: string;
-  entityId?: number; // Player ID (>0) or negative Drone ID (<0)
-  kind: 'enemy' | 'ally' | 'drone' | 'flag-ds' | 'flag-be' | 'flag-rabbit' | 'ghost' | 'lead';
+  entityId?: number; // Player ID (>0) or negative Drone/Base/Vehicle ID (<0)
+  kind:
+    | 'enemy'
+    | 'ally'
+    | 'drone'
+    | 'flag-ds'
+    | 'flag-be'
+    | 'flag-rabbit'
+    | 'ghost'
+    | 'base'
+    | 'vehicle'
+    | 'lead';
   label: string;
   distM: number;
   hp: number;
@@ -122,6 +139,8 @@ export class BlueplateRenderer {
   private playerRigs = new Map<number, PlayerVisualRig>();
   private projMeshes = new Map<number, THREE.Group>();
   private droneMeshes = new Map<number, THREE.Group>();
+  private baseObjMeshes = new Map<number, BaseObjectVisual>();
+  private vehicleMeshes = new Map<number, VehicleVisual>();
   private flagMeshes: [THREE.Group, THREE.Group];
   private rabbitFlagMesh: THREE.Group;
   private rabbitAuraMesh: THREE.Mesh;
@@ -304,10 +323,10 @@ export class BlueplateRenderer {
   }
 
   /**
-   * Live biome & geometry swap for the 5-map pack — cleanly disposes previous map assets!
+   * Live biome & geometry swap for the 5-map pack + custom Map Forge maps — cleanly disposes previous map assets!
    */
-  loadMap(map: MapDefinition): void {
-    if (this.currentMapId === map.id) return;
+  loadMap(map: MapDefinition, forceReload = false): void {
+    if (!forceReload && this.currentMapId === map.id && map.id !== 'custom') return;
     this.currentMapId = map.id;
 
     // Dispose old sky, terrain & architectural world props
@@ -729,12 +748,31 @@ export class BlueplateRenderer {
       this.camera.updateProjectionMatrix();
     }
 
-    // 2. Camera positioning + subtle ski-carving roll bank + optional reconciliation smooth offset
+    // 2. Camera positioning: Vehicle Chase Flight Cam OR 3rd-Person OR 1st-Person Ski-Carve Cam!
     const eyeX = human.pos.x + (smoothOffset?.x ?? 0);
     const eyeY = human.pos.y + armor.eyeHeight + (smoothOffset?.y ?? 0);
     const eyeZ = human.pos.z + (smoothOffset?.z ?? 0);
+    const drivenVehicle =
+      human.vehicleId != null
+        ? world.vehicles.find((vh) => vh.id === human.vehicleId && vh.alive)
+        : undefined;
 
-    if (this.thirdPerson || !human.alive) {
+    if (drivenVehicle) {
+      const look = forwardFromYawPitch(drivenVehicle.yaw, drivenVehicle.pitch);
+      const camDist = drivenVehicle.kind === 'grav_cycle' ? 9.5 : 13.5;
+      const liftY = drivenVehicle.kind === 'shrike' ? 3.2 : 4.2;
+      const cx = drivenVehicle.pos.x - look.x * camDist;
+      const cz = drivenVehicle.pos.z - look.z * camDist;
+      const minGround = world.map.heightAt(cx, cz) + 1.8;
+      const cy = Math.max(minGround, drivenVehicle.pos.y + liftY - look.y * camDist * 0.65);
+      this.camera.position.set(cx, cy, cz);
+      this.camera.lookAt(
+        drivenVehicle.pos.x + look.x * 26,
+        drivenVehicle.pos.y + 1.0 + look.y * 26,
+        drivenVehicle.pos.z + look.z * 26,
+      );
+      this.viewmodel.root.visible = false;
+    } else if (this.thirdPerson || !human.alive) {
       const look = forwardFromYawPitch(human.yaw, human.pitch);
       const camDist = human.alive ? 6.6 : 11.0;
       const cx = eyeX - look.x * camDist;
@@ -813,7 +851,7 @@ export class BlueplateRenderer {
         this.playerRigs.set(p.id, rig);
       }
 
-      const showMesh = p.alive && (p.id !== human.id || this.thirdPerson);
+      const showMesh = p.alive && p.vehicleId == null && (p.id !== human.id || this.thirdPerson);
       rig.group.visible = showMesh;
       if (showMesh) {
         rig.group.position.set(p.pos.x, p.pos.y, p.pos.z);
@@ -881,6 +919,74 @@ export class BlueplateRenderer {
       if (!activeDroneIds.has(id)) {
         this.scene.remove(mesh);
         this.droneMeshes.delete(id);
+      }
+    }
+
+    // 5.5 Sync Sculpted Tribes 2 Base Infrastructure (Generators, Turrets, Sensors, Inventory & Vehicle Pads)
+    const activeBaseIds = new Set<number>();
+    for (const obj of world.baseObjects) {
+      activeBaseIds.add(obj.id);
+      let vis = this.baseObjMeshes.get(obj.id);
+      if (!vis) {
+        vis = buildBaseObjectVisual(obj);
+        this.scene.add(vis.group);
+        this.baseObjMeshes.set(obj.id, vis);
+      }
+      vis.group.position.set(obj.pos.x, obj.pos.y, obj.pos.z);
+      vis.glowMat.color.setHex(obj.powered ? vis.activeColor : 0x33161c);
+      if (vis.coreMesh) {
+        const pulse = obj.powered ? 0.92 + Math.sin(world.timeSec * 5 + obj.id) * 0.08 : 0.35;
+        vis.coreMesh.scale.set(pulse, 1, pulse);
+      }
+      if (vis.turretHead) {
+        vis.turretHead.rotation.y = obj.yaw;
+        vis.turretHead.rotation.x = obj.pitch;
+      }
+      if (vis.radarDish) {
+        vis.radarDish.rotation.y = obj.yaw;
+      }
+    }
+    for (const [id, vis] of this.baseObjMeshes) {
+      if (!activeBaseIds.has(id)) {
+        this.scene.remove(vis.group);
+        this.disposeObjectTree(vis.group);
+        this.baseObjMeshes.delete(id);
+      }
+    }
+
+    // 5.6 Sync Sculpted Tribes 2 Vehicles (Grav Cycle, Shrike VTOL, Beowulf Tank)
+    const activeVehIds = new Set<number>();
+    for (const v of world.vehicles) {
+      activeVehIds.add(v.id);
+      let vis = this.vehicleMeshes.get(v.id);
+      if (!vis) {
+        vis = buildVehicleVisual(v);
+        this.scene.add(vis.group);
+        this.vehicleMeshes.set(v.id, vis);
+      }
+      vis.group.visible = v.alive;
+      if (v.alive) {
+        vis.group.position.set(v.pos.x, v.pos.y, v.pos.z);
+        vis.group.rotation.order = 'YXZ';
+        vis.group.rotation.y = v.yaw;
+        vis.group.rotation.x = v.kind === 'shrike' ? v.pitch * 0.65 : 0;
+        vis.group.rotation.z = v.roll;
+        const vSpd = len3(v.vel.x, v.vel.y, v.vel.z);
+        vis.thrusterGlow.visible = v.driverId !== null;
+        if (v.driverId !== null) {
+          const thrustScale = 0.75 + clamp(vSpd / 55, 0, 1.2) + Math.sin(world.timeSec * 40) * 0.12;
+          vis.thrusterGlow.scale.set(1, 1, thrustScale);
+        }
+        if (vis.turretHead) {
+          vis.turretHead.rotation.x = clamp(v.pitch, -0.35, 0.75);
+        }
+      }
+    }
+    for (const [id, vis] of this.vehicleMeshes) {
+      if (!activeVehIds.has(id)) {
+        this.scene.remove(vis.group);
+        this.disposeObjectTree(vis.group);
+        this.vehicleMeshes.delete(id);
       }
     }
 
@@ -1124,6 +1230,105 @@ export class BlueplateRenderer {
             dist: proj.distM,
           };
         }
+      }
+    }
+
+    // 2.5 Base Infrastructure & Vehicle Waypoints (Enemy Gen/Turrets + nearby Mountable Vehicles!)
+    for (let i = 0; i < world.baseObjects.length; i++) {
+      const obj = world.baseObjects[i];
+      if (obj.kind === 'vpad') continue;
+      const proj = projectPoint(obj.pos.x, obj.pos.y + 5.2, obj.pos.z);
+      if (proj.offscreen) continue;
+      const isEnemy = obj.team !== human.team;
+      if (!isEnemy && obj.kind === 'inventory' && proj.distM < 85) {
+        out.push({
+          id: `base-${obj.id}`,
+          entityId: -(1000 + obj.id),
+          kind: 'base',
+          label: obj.powered ? 'INVENTORY PAD' : 'INV (NO POWER)',
+          distM: Math.round(proj.distM),
+          hp: obj.hp,
+          maxHp: obj.maxHp,
+          hpRatio: 1,
+          carryingFlag: false,
+          sx: proj.sx,
+          sy: proj.sy,
+          offscreen: false,
+          edgeAngleRad: 0,
+        });
+      } else if (obj.kind === 'generator' && proj.distM < 220) {
+        out.push({
+          id: `base-${obj.id}`,
+          entityId: -(1000 + obj.id),
+          kind: isEnemy ? 'enemy' : 'base',
+          label: obj.hp > 0 ? obj.label : `${obj.label} [DOWN]`,
+          distM: Math.round(proj.distM),
+          hp: Math.ceil(obj.hp),
+          maxHp: obj.maxHp,
+          hpRatio: clamp(obj.hp / Math.max(1, obj.maxHp), 0, 1),
+          carryingFlag: false,
+          sx: proj.sx,
+          sy: proj.sy,
+          offscreen: false,
+          edgeAngleRad: 0,
+        });
+      } else if (isEnemy && obj.kind === 'turret' && obj.hp > 0 && proj.distM < 150) {
+        out.push({
+          id: `base-${obj.id}`,
+          entityId: -(1000 + obj.id),
+          kind: 'enemy',
+          label: obj.label,
+          distM: Math.round(proj.distM),
+          hp: Math.ceil(obj.hp),
+          maxHp: obj.maxHp,
+          hpRatio: clamp(obj.hp / Math.max(1, obj.maxHp), 0, 1),
+          carryingFlag: false,
+          sx: proj.sx,
+          sy: proj.sy,
+          offscreen: false,
+          edgeAngleRad: 0,
+        });
+      }
+    }
+
+    for (let i = 0; i < world.vehicles.length; i++) {
+      const v = world.vehicles[i];
+      if (!v.alive || v.driverId === human.id) continue;
+      const proj = projectPoint(v.pos.x, v.pos.y + 3.2, v.pos.z);
+      if (proj.offscreen) continue;
+      const isOccupiedEnemy = v.driverId !== null && v.team !== human.team;
+      if (isOccupiedEnemy && proj.distM < 260) {
+        out.push({
+          id: `veh-${v.id}`,
+          entityId: -(2000 + v.id),
+          kind: 'enemy',
+          label: VEHICLE_SPECS[v.kind].name.toUpperCase(),
+          distM: Math.round(proj.distM),
+          hp: Math.ceil(v.hp),
+          maxHp: v.maxHp,
+          hpRatio: clamp(v.hp / Math.max(1, v.maxHp), 0, 1),
+          carryingFlag: false,
+          sx: proj.sx,
+          sy: proj.sy,
+          offscreen: false,
+          edgeAngleRad: 0,
+        });
+      } else if (v.driverId === null && proj.distM < 95) {
+        out.push({
+          id: `veh-${v.id}`,
+          entityId: -(2000 + v.id),
+          kind: 'vehicle',
+          label: `[E] ${VEHICLE_SPECS[v.kind].name.toUpperCase()}`,
+          distM: Math.round(proj.distM),
+          hp: Math.ceil(v.hp),
+          maxHp: v.maxHp,
+          hpRatio: clamp(v.hp / Math.max(1, v.maxHp), 0, 1),
+          carryingFlag: false,
+          sx: proj.sx,
+          sy: proj.sy,
+          offscreen: false,
+          edgeAngleRad: 0,
+        });
       }
     }
 

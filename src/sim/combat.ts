@@ -1,7 +1,9 @@
 import { ARMOR_CLASSES, GRENADES, WEAPONS } from '../content/loadouts';
+import { applyDamageToBaseObject } from './baseObjects';
 import { clamp, dist3, dot3, forwardFromYawPitch, GRAVITY, normalize3, type Vec3 } from './detMath';
 import { segmentHitsWorld } from './terrain';
 import type {
+  BaseObjectState,
   FlagState,
   MapDefinition,
   PlayerState,
@@ -9,7 +11,9 @@ import type {
   SimEvent,
   TargetDrone,
   TeamId,
+  VehicleState,
 } from './types';
+import { applyDamageToVehicle } from './vehicles';
 
 export interface CombatContext {
   map: MapDefinition;
@@ -17,6 +21,8 @@ export interface CombatContext {
   projectiles: ProjectileState[];
   flags: [FlagState, FlagState];
   drones: TargetDrone[];
+  baseObjects?: BaseObjectState[];
+  vehicles?: VehicleState[];
   events: SimEvent[];
   timeSec: number;
   freeForAll?: boolean;
@@ -384,6 +390,47 @@ function detonateProjectile(
       });
       if (dr.hp <= 0) dr.respawnTimer = 4.5;
     }
+
+    // Splash on destructible Base Objects (Generators, Turrets, Sensors)
+    if (ctx.baseObjects) {
+      for (let i = 0; i < ctx.baseObjects.length; i++) {
+        const obj = ctx.baseObjects[i];
+        if (!obj.destructible || obj.hp <= 0) continue;
+        const center: Vec3 = { x: obj.pos.x, y: obj.pos.y + 2.0, z: obj.pos.z };
+        const d = dist3(impactPos, center);
+        if (d > proj.splashRadius + obj.radius) continue;
+        const falloff = clamp(1 - d / (proj.splashRadius + obj.radius), 0.18, 1.0);
+        applyDamageToBaseObject(
+          obj,
+          proj.splashDamage * falloff,
+          proj.ownerId,
+          proj.ownerTeam,
+          proj.weaponId,
+          false,
+          ctx,
+        );
+      }
+    }
+
+    // Splash on Vehicles
+    if (ctx.vehicles) {
+      for (let i = 0; i < ctx.vehicles.length; i++) {
+        const v = ctx.vehicles[i];
+        if (!v.alive) continue;
+        const d = dist3(impactPos, v.pos);
+        if (d > proj.splashRadius + v.radius) continue;
+        const falloff = clamp(1 - d / (proj.splashRadius + v.radius), 0.18, 1.0);
+        applyDamageToVehicle(
+          v,
+          proj.splashDamage * falloff,
+          proj.ownerId,
+          proj.ownerTeam,
+          proj.weaponId,
+          false,
+          ctx,
+        );
+      }
+    }
   }
 }
 
@@ -456,6 +503,59 @@ export function stepProjectiles(dt: number, ctx: CombatContext): void {
       ctx.projectiles.splice(i, 1);
       continue;
     }
+
+    // 2.5 Check direct hits on Base Objects & Vehicles
+    let hitSandboxTarget = false;
+    if (ctx.baseObjects) {
+      for (let j = 0; j < ctx.baseObjects.length; j++) {
+        const obj = ctx.baseObjects[j];
+        if (!obj.destructible || obj.hp <= 0) continue;
+        if (!ctx.freeForAll && obj.team === proj.ownerTeam) continue;
+        const center: Vec3 = { x: obj.pos.x, y: obj.pos.y + 2.2, z: obj.pos.z };
+        const cp = closestPointOnSegment(proj.prevPos, proj.pos, center);
+        if (dist3(cp, center) <= obj.radius + 0.5) {
+          applyDamageToBaseObject(
+            obj,
+            proj.directDamage,
+            proj.ownerId,
+            proj.ownerTeam,
+            proj.weaponId,
+            true,
+            ctx,
+          );
+          detonateProjectile(proj, cp, null, null, ctx);
+          ctx.projectiles.splice(i, 1);
+          hitSandboxTarget = true;
+          break;
+        }
+      }
+    }
+    if (hitSandboxTarget) continue;
+
+    if (ctx.vehicles) {
+      for (let j = 0; j < ctx.vehicles.length; j++) {
+        const v = ctx.vehicles[j];
+        if (!v.alive) continue;
+        if (v.driverId === proj.ownerId && proj.age < 0.15) continue;
+        const cp = closestPointOnSegment(proj.prevPos, proj.pos, v.pos);
+        if (dist3(cp, v.pos) <= v.radius + 0.5) {
+          applyDamageToVehicle(
+            v,
+            proj.directDamage,
+            proj.ownerId,
+            proj.ownerTeam,
+            proj.weaponId,
+            true,
+            ctx,
+          );
+          detonateProjectile(proj, cp, null, null, ctx);
+          ctx.projectiles.splice(i, 1);
+          hitSandboxTarget = true;
+          break;
+        }
+      }
+    }
+    if (hitSandboxTarget) continue;
 
     // 3. Check world terrain & static structures
     const worldHit = segmentHitsWorld(proj.prevPos, proj.pos, ctx.map, 4);

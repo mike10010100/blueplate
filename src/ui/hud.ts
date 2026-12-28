@@ -20,10 +20,17 @@ import {
 import type { DualSenseDemoCue, DualSenseStatus } from '../input/dualsenseHaptics';
 import type { NetStatusView } from '../net/netSession';
 import type { TacticalScreenMarker } from '../render/renderer';
-import { len3, MS_TO_KMH } from '../sim/detMath';
+import {
+  createForgeTemplate,
+  type ForgeBrushTool,
+  type ForgeMapData,
+  type ForgePresetId,
+} from '../sim/customMap';
+import { dist3, len3, MS_TO_KMH } from '../sim/detMath';
 import { formatTimeMs, type TimeTrialPhase } from '../sim/timeTrial';
 import type {
   ArmorClassId,
+  BiomeKind,
   BotDifficulty,
   GameModeId,
   MapDefinition,
@@ -32,9 +39,12 @@ import type {
   SimEvent,
   WeaponId,
 } from '../sim/types';
+import { VEHICLE_SPECS } from '../sim/vehicles';
 import type { GameWorld } from '../sim/world';
+import type { CommunityCustomMap } from '../storage/atprotoMaps';
 import type { LocalPbRecord, RouteLeaderboardEntry } from '../storage/atprotoRoutes';
 import type { DailyRouteChallenge } from '../storage/drandDaily';
+import { bindMapForgeCanvas } from './mapForge';
 import type { VgsChatEntry, VgsController } from './vgs';
 
 export interface MenuSelection {
@@ -47,6 +57,7 @@ export interface MenuSelection {
   weapons: [WeaponId, WeaponId];
   thirdPerson: boolean;
   muted: boolean;
+  basePlayEnabled: boolean;
 }
 
 export interface TimeTrialHudSnapshot {
@@ -89,6 +100,11 @@ export interface HudCallbacks {
   onRaceDailyRoute: () => void;
   onRefreshLeaderboard: (mapId: MapId) => Promise<RouteLeaderboardEntry[]>;
   onRaceLeaderboardGhost: (entry: RouteLeaderboardEntry) => Promise<void>;
+  onTestForgeMap: (data: ForgeMapData) => void;
+  onExportForgeMap: (data: ForgeMapData) => Promise<string>;
+  onImportForgeMap: (bpmCode: string) => Promise<ForgeMapData>;
+  onPublishForgeMap: (data: ForgeMapData) => Promise<string>;
+  onScanCommunityMaps: () => Promise<CommunityCustomMap[]>;
   getBindings: () => ControlBindings;
   onUpdateBindings: (next: ControlBindings) => void;
   onCaptureStateChange: (capturing: boolean) => void;
@@ -130,7 +146,7 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
-type MenuTab = 'play' | 'multiplayer' | 'controller' | 'atproto';
+type MenuTab = 'play' | 'multiplayer' | 'forge' | 'controller' | 'atproto';
 
 export class HudController {
   private readonly hudRoot: HTMLElement;
@@ -167,6 +183,15 @@ export class HudController {
   private leaderboardEntries: RouteLeaderboardEntry[] = [];
   private leaderboardStatus = 'Press Refresh to scan SIM-verified ATProto runs + local PB';
   private lastTtFinishKey = '';
+
+  // Phase 5 Map Forge editor state
+  private forgeData: ForgeMapData = createForgeTemplate('twin-bowls', 'alpine');
+  private forgeTool: ForgeBrushTool = 'bowl';
+  private forgeMirrorCtf = true;
+  private forgeBrushRadius = 3.2;
+  private forgeStatus = 'Paint hills & ski-bowls on the canvas, then click TEST SKI MAP!';
+  private forgeExportCode = '';
+  private communityMaps: CommunityCustomMap[] = [];
 
   // Live controller remap capture state
   private capturingAction: GameAction | null = null;
@@ -241,6 +266,7 @@ export class HudController {
   private elTtSteps!: HTMLElement;
   private elTtFinish!: HTMLElement;
   private elNetPill!: HTMLElement;
+  private elInteractPrompt!: HTMLElement;
   private elHints!: HTMLElement;
   private elHpText!: HTMLElement;
   private elEnText!: HTMLElement;
@@ -309,6 +335,22 @@ export class HudController {
   syncSelection(sel: MenuSelection): void {
     this.selection = { ...sel, weapons: [...sel.weapons] };
     if (this.dialog.open && !this.capturingAction) this.renderDialogBody();
+  }
+
+  setForgeMapData(data: ForgeMapData): void {
+    this.forgeData = {
+      title: data.title,
+      biome: data.biome,
+      heights: new Float32Array(data.heights),
+      structures: data.structures.map((s) => ({ ...s })),
+    };
+    if (this.dialog.open && this.activeTab === 'forge' && !this.capturingAction) {
+      this.renderDialogBody();
+    }
+  }
+
+  getForgeMapData(): ForgeMapData {
+    return this.forgeData;
   }
 
   setNetStatus(status: NetStatusView): void {
@@ -475,6 +517,24 @@ export class HudController {
           ? `${actor.handle} SCORED FOR ${ev.team === 0 ? 'DIAMOND SWORD' : 'BLOOD EAGLE'}`
           : '';
         this.accoladeUntil = now + 2400;
+      } else if (
+        (ev.type === 'base_destroyed' ||
+          ev.type === 'base_repaired' ||
+          ev.type === 'vehicle_destroyed') &&
+        ev.label
+      ) {
+        this.accoladeText = ev.label;
+        this.accoladeSub =
+          ev.type === 'base_destroyed'
+            ? 'BASE POWER GRID COMPROMISED'
+            : ev.type === 'base_repaired'
+              ? 'BASE SYSTEMS RESTORED'
+              : 'VEHICLE ELIMINATED';
+        this.accoladeUntil = now + 2600;
+      } else if (ev.type === 'resupply' && ev.actorId === humanId) {
+        this.accoladeText = 'INVENTORY RESUPPLIED';
+        this.accoladeSub = 'ARMOR · ENERGY · NITRONS AT 100%';
+        this.accoladeUntil = now + 1500;
       } else if (ev.type === 'kill') {
         const killer = world.players.find((p) => p.id === ev.actorId);
         const victim = world.players.find((p) => p.id === ev.targetId);
@@ -811,58 +871,124 @@ export class HudController {
       this.lastTtFinishKey = '';
     }
 
-    // Health & Energy meters
-    const hpPct = Math.max(0, Math.min(100, (p.hp / p.maxHp) * 100));
-    const enPct = Math.max(0, Math.min(100, (p.energy / p.maxEnergy) * 100));
-    this.elHpText.textContent = `${Math.ceil(p.hp)} / ${p.maxHp}`;
-    this.elEnText.textContent = `${Math.round(p.energy)} / ${p.maxEnergy}`;
-    this.elHpBar.style.width = `${hpPct}%`;
-    this.elHpBar.className = hpPct < 30 ? 'bar-fill hp low' : 'bar-fill hp';
-    this.elEnBar.style.width = `${enPct}%`;
+    // Health & Energy meters + Vehicle HUD & Contextual Interact Prompt!
+    const drivenVeh =
+      p.vehicleId != null
+        ? world.vehicles.find((vh) => vh.id === p.vehicleId && vh.alive)
+        : undefined;
+
+    if (drivenVeh) {
+      const vSpec = VEHICLE_SPECS[drivenVeh.kind];
+      const vHpPct = Math.max(0, Math.min(100, (drivenVeh.hp / drivenVeh.maxHp) * 100));
+      const vEnPct = Math.max(0, Math.min(100, (drivenVeh.energy / drivenVeh.maxEnergy) * 100));
+      this.elHpText.textContent = `${vSpec.name.toUpperCase()} ${Math.ceil(drivenVeh.hp)}/${drivenVeh.maxHp}`;
+      this.elEnText.textContent = `BOOST ${Math.round(drivenVeh.energy)}/${drivenVeh.maxEnergy}`;
+      this.elHpBar.style.width = `${vHpPct}%`;
+      this.elHpBar.className = vHpPct < 30 ? 'bar-fill hp low' : 'bar-fill hp';
+      this.elEnBar.style.width = `${vEnPct}%`;
+
+      this.elInteractPrompt.className = 'interact-prompt show vehicle-active';
+      this.elInteractPrompt.textContent = `PILOTING ${vSpec.name.toUpperCase()} · [SPACE] BOOST · [LMB] FIRE · [E] EJECT`;
+    } else {
+      const hpPct = Math.max(0, Math.min(100, (p.hp / p.maxHp) * 100));
+      const enPct = Math.max(0, Math.min(100, (p.energy / p.maxEnergy) * 100));
+      this.elHpText.textContent = `${Math.ceil(p.hp)} / ${p.maxHp}`;
+      this.elEnText.textContent = `${Math.round(p.energy)} / ${p.maxEnergy}`;
+      this.elHpBar.style.width = `${hpPct}%`;
+      this.elHpBar.className = hpPct < 30 ? 'bar-fill hp low' : 'bar-fill hp';
+      this.elEnBar.style.width = `${enPct}%`;
+
+      let promptText = '';
+      if (p.alive && !this.dialog.open) {
+        let bestVehDist = 9.5;
+        for (const v of world.vehicles) {
+          if (!v.alive || v.driverId !== null) continue;
+          const d = dist3(p.pos, v.pos);
+          if (d < bestVehDist) {
+            bestVehDist = d;
+            promptText = `[E] MOUNT ${VEHICLE_SPECS[v.kind].name.toUpperCase()}`;
+          }
+        }
+        if (!promptText) {
+          for (const obj of world.baseObjects) {
+            if (obj.team !== p.team || !obj.destructible || obj.hp >= obj.maxHp) continue;
+            if (dist3(p.pos, obj.pos) <= 10.5) {
+              const pct = Math.round((obj.hp / Math.max(1, obj.maxHp)) * 100);
+              promptText = `HOLD [E] REPAIR ${obj.label} (${pct}%)`;
+              break;
+            }
+          }
+        }
+      }
+      if (promptText) {
+        this.elInteractPrompt.className = 'interact-prompt show';
+        this.elInteractPrompt.textContent = promptText;
+      } else {
+        this.elInteractPrompt.className = 'interact-prompt';
+      }
+    }
 
     // Speedometer + flight state pills
     this.elSpeedVal.textContent = String(speedKmh);
     this.elSpeedVal.className =
       speedKmh >= 240 ? 'speed-val blazing' : speedKmh >= 150 ? 'speed-val fast' : 'speed-val';
-    this.elPillSki.textContent = autoSkiActive ? 'AUTO-SKI' : 'SKI';
-    this.elPillSki.className = p.skiing ? 'pill-tag on-ski' : 'pill-tag';
+    this.elPillSki.textContent = drivenVeh
+      ? VEHICLE_SPECS[drivenVeh.kind].name.toUpperCase()
+      : autoSkiActive
+        ? 'AUTO-SKI'
+        : 'SKI';
+    this.elPillSki.className = p.skiing || drivenVeh ? 'pill-tag on-ski' : 'pill-tag';
     this.elPillJet.className = p.jetting ? 'pill-tag on-jet' : 'pill-tag';
     this.elPillDownjet.className = p.downjetting ? 'pill-tag on-downjet' : 'pill-tag';
-    this.elPillDownjet.style.display = p.pack === 'downjet' ? '' : 'none';
+    this.elPillDownjet.style.display = p.pack === 'downjet' && !drivenVeh ? '' : 'none';
     this.elPillShield.className = p.shieldActive ? 'pill-tag on-shield' : 'pill-tag';
-    this.elPillShield.style.display = p.pack === 'shield' ? '' : 'none';
+    this.elPillShield.style.display = p.pack === 'shield' && !drivenVeh ? '' : 'none';
 
     // Weapons & pack card
-    const w0 = WEAPONS[p.weapons[0]];
-    const w1 = WEAPONS[p.weapons[1]];
-    const swapHint = usingGamepad
-      ? formatGamepadBinding(
-          bindings.gamepad.swapWeapon[0] ?? { kind: 'button', index: 3 },
-          promptFamily,
-        )
-      : '';
-    this.elWep0.textContent = usingGamepad
-      ? `${p.activeSlot === 0 ? '▸ ' : ''}${w0.shortName}${p.activeSlot === 1 ? ` [${swapHint}]` : ''}`
-      : `[1] ${w0.shortName}`;
-    this.elWep0.className = p.activeSlot === 0 ? 'weapon-item active' : 'weapon-item';
-    this.elWep1.textContent = usingGamepad
-      ? `${p.activeSlot === 1 ? '▸ ' : ''}${w1.shortName}${p.activeSlot === 0 ? ` [${swapHint}]` : ''}`
-      : `[2] ${w1.shortName}`;
-    this.elWep1.className = p.activeSlot === 1 ? 'weapon-item active' : 'weapon-item';
-    const gKey = usingGamepad
-      ? formatGamepadBinding(
-          bindings.gamepad.grenade[0] ?? { kind: 'button', index: 1 },
-          promptFamily,
-        )
-      : 'G';
-    this.elGrenade.textContent = `[${gKey}] ${GRENADES[p.grenadeType].name} ×${p.grenadeAmmo}`;
-    const cdText =
-      p.pack === 'thrust' && p.thrustCooldown > 0
-        ? ` (${p.thrustCooldown.toFixed(1)}s)`
-        : p.pack === 'shield' && p.shieldActive
-          ? ' [ON]'
-          : '';
-    this.elPackLine.textContent = `PACK: ${PACK_LABELS[p.pack].name.toUpperCase()}${cdText}`;
+    if (drivenVeh) {
+      const vSpec = VEHICLE_SPECS[drivenVeh.kind];
+      this.elWep0.textContent = `[LMB] ${vSpec.weaponLabel}`;
+      this.elWep0.className = 'weapon-item active';
+      this.elWep1.textContent = '[E] EJECT TO SKIS';
+      this.elWep1.className = 'weapon-item';
+      this.elGrenade.textContent = world.teamPower[p.team]
+        ? 'BASE POWER: ONLINE ✓'
+        : '⚠ BASE GENERATOR DOWN';
+      this.elPackLine.textContent = `VEHICLE: ${vSpec.name.toUpperCase()}`;
+    } else {
+      const w0 = WEAPONS[p.weapons[0]];
+      const w1 = WEAPONS[p.weapons[1]];
+      const swapHint = usingGamepad
+        ? formatGamepadBinding(
+            bindings.gamepad.swapWeapon[0] ?? { kind: 'button', index: 3 },
+            promptFamily,
+          )
+        : '';
+      this.elWep0.textContent = usingGamepad
+        ? `${p.activeSlot === 0 ? '▸ ' : ''}${w0.shortName}${p.activeSlot === 1 ? ` [${swapHint}]` : ''}`
+        : `[1] ${w0.shortName}`;
+      this.elWep0.className = p.activeSlot === 0 ? 'weapon-item active' : 'weapon-item';
+      this.elWep1.textContent = usingGamepad
+        ? `${p.activeSlot === 1 ? '▸ ' : ''}${w1.shortName}${p.activeSlot === 0 ? ` [${swapHint}]` : ''}`
+        : `[2] ${w1.shortName}`;
+      this.elWep1.className = p.activeSlot === 1 ? 'weapon-item active' : 'weapon-item';
+      const gKey = usingGamepad
+        ? formatGamepadBinding(
+            bindings.gamepad.grenade[0] ?? { kind: 'button', index: 1 },
+            promptFamily,
+          )
+        : 'G';
+      this.elGrenade.textContent = `[${gKey}] ${GRENADES[p.grenadeType].name} ×${p.grenadeAmmo}`;
+      const cdText =
+        p.pack === 'thrust' && p.thrustCooldown > 0
+          ? ` (${p.thrustCooldown.toFixed(1)}s)`
+          : p.pack === 'shield' && p.shieldActive
+            ? ' [ON]'
+            : '';
+      const genTag =
+        world.baseObjects.length > 0 && !world.teamPower[p.team] ? ' · ⚠ GEN DOWN' : '';
+      this.elPackLine.textContent = `PACK: ${PACK_LABELS[p.pack].name.toUpperCase()}${cdText}${genTag}`;
+    }
 
     // Accolade banner
     if (now < this.accoladeUntil) {
@@ -1055,6 +1181,10 @@ export class HudController {
         el.innerHTML = `<div class="iff-ally-dot"></div>${showName ? `<div class="iff-dist">${m.distM}m</div>` : ''}`;
       } else if (m.kind === 'ghost') {
         el.innerHTML = `<div class="iff-ghost-tag">${escapeHtml(m.label)} · ${m.distM}m</div>`;
+      } else if (m.kind === 'base') {
+        el.innerHTML = `<div class="iff-base-tag">${escapeHtml(m.label)} · ${m.distM}m</div>`;
+      } else if (m.kind === 'vehicle') {
+        el.innerHTML = `<div class="iff-veh-tag">${escapeHtml(m.label)} · ${m.distM}m</div>`;
       } else if (m.kind === 'flag-ds' || m.kind === 'flag-be' || m.kind === 'flag-rabbit') {
         const arrow = m.offscreen
           ? `<div class="iff-edge-arrow" style="transform:rotate(${((m.edgeAngleRad * 180) / Math.PI + 90).toFixed(1)}deg)">▲</div>`
@@ -1110,7 +1240,11 @@ export class HudController {
     const cx = size * 0.5;
     const cy = size * 0.5;
     const rad = cx - 4;
-    const rangeM = 280; // 280m tactical radius covers the whole valley around you!
+    const h = world.getHuman();
+    const sensorUp = world.baseObjects.some(
+      (o) => o.team === h.team && o.kind === 'sensor' && o.powered,
+    );
+    const rangeM = sensorUp ? 420 : 280; // Powered Base Radar Sensor boosts tactical radar range to 420m!
 
     ctx.clearRect(0, 0, size, size);
 
@@ -1144,7 +1278,6 @@ export class HudController {
     ctx.fillStyle = 'rgba(56, 232, 255, 0.1)';
     ctx.fill();
 
-    const h = world.getHuman();
     // Forward direction in XZ from yaw: fwd = (-sin(yaw), -cos(yaw)), right = (cos(yaw), -sin(yaw))
     const sinY = Math.sin(h.yaw);
     const cosY = Math.cos(h.yaw);
@@ -1195,6 +1328,20 @@ export class HudController {
       ctx.strokeStyle = '#4df8ff';
       ctx.lineWidth = 1.8;
       ctx.stroke();
+    }
+
+    // Parked / Active Vehicles on radar
+    for (let i = 0; i < world.vehicles.length; i++) {
+      const v = world.vehicles[i];
+      if (!v.alive || v.driverId === h.id) continue;
+      const vpt = toRadar(v.pos.x, v.pos.z);
+      ctx.fillStyle = v.team === h.team ? '#52ffa0' : '#ff8c2b';
+      ctx.beginPath();
+      ctx.moveTo(vpt.x, vpt.y - 4);
+      ctx.lineTo(vpt.x + 3.5, vpt.y + 3);
+      ctx.lineTo(vpt.x - 3.5, vpt.y + 3);
+      ctx.closePath();
+      ctx.fill();
     }
 
     // Practice Drones
@@ -1333,6 +1480,7 @@ export class HudController {
       <div class="vgs-menu" id="bp-vgs-menu" style="display:none"></div>
       <div class="vgs-feed" id="bp-vgs-feed"></div>
       <div class="click-to-lock" id="bp-click-lock" style="display:none">CLICK TO AIM WITH MOUSE · OR USE CONTROLLER STICKS · TAB FOR MENU</div>
+      <div class="interact-prompt" id="bp-interact-prompt"></div>
 
       <div class="hud-bottom">
         <div class="meter-card">
@@ -1396,6 +1544,7 @@ export class HudController {
     this.elTtSteps = this.hudRoot.querySelector('#bp-tt-steps') as HTMLElement;
     this.elTtFinish = this.hudRoot.querySelector('#bp-tt-finish') as HTMLElement;
     this.elNetPill = this.hudRoot.querySelector('#bp-net-pill') as HTMLElement;
+    this.elInteractPrompt = this.hudRoot.querySelector('#bp-interact-prompt') as HTMLElement;
     this.elHints = this.hudRoot.querySelector('#bp-hints') as HTMLElement;
     this.elHpText = this.hudRoot.querySelector('#bp-hp-text') as HTMLElement;
     this.elEnText = this.hudRoot.querySelector('#bp-en-text') as HTMLElement;
@@ -1624,15 +1773,18 @@ export class HudController {
               <option value="shazbot"${this.selection.botDifficulty === 'shazbot' ? ' selected' : ''}>Shazbot (Ace)</option>
             </select>
           </label>
-          <div class="btn-row" style="margin-top:8px">
-            <button type="button" class="btn${this.selection.thirdPerson ? ' selected' : ''}" data-toggle-cam data-focus-id="toggle-cam">
-              ${this.selection.thirdPerson ? 'CAMERA: 3RD-PERSON' : 'CAMERA: 1ST-PERSON'}
+          <div class="btn-row" style="margin-top:8px;gap:6px">
+            <button type="button" class="btn${this.selection.thirdPerson ? ' selected' : ''}" style="padding:5px 8px;font-size:11px" data-toggle-cam data-focus-id="toggle-cam">
+              ${this.selection.thirdPerson ? 'CAM: 3RD' : 'CAM: 1ST'}
             </button>
-            <button type="button" class="btn${this.selection.muted ? ' selected' : ''}" data-toggle-mute data-focus-id="toggle-mute">
-              ${this.selection.muted ? 'AUDIO: MUTED' : 'AUDIO: ON'}
+            <button type="button" class="btn${this.selection.muted ? ' selected' : ''}" style="padding:5px 8px;font-size:11px" data-toggle-mute data-focus-id="toggle-mute">
+              ${this.selection.muted ? 'AUDIO: OFF' : 'AUDIO: ON'}
             </button>
-            <button type="button" class="btn selected" data-toggle-kb-preset data-focus-id="toggle-kb-preset">
-              ${modernKb ? 'KB: SPACE JET / SHIFT DIVE' : 'KB: CLASSIC TRIBES (SPACE SKI)'}
+            <button type="button" class="btn${this.selection.basePlayEnabled ? ' selected' : ''}" style="padding:5px 8px;font-size:11px" data-toggle-baseplay data-focus-id="toggle-baseplay">
+              ${this.selection.basePlayEnabled ? 'BASE PLAY: FULL' : 'BASE PLAY: COMP'}
+            </button>
+            <button type="button" class="btn selected" style="padding:5px 8px;font-size:11px" data-toggle-kb-preset data-focus-id="toggle-kb-preset">
+              ${modernKb ? 'KB: SPACE JET / SHIFT DIVE' : 'KB: CLASSIC TRIBES'}
             </button>
           </div>
         </section>
@@ -1925,6 +2077,114 @@ export class HudController {
     `;
   }
 
+  private renderMapForgeTab(): string {
+    const tools: Array<{ id: ForgeBrushTool; label: string }> = [
+      { id: 'raise', label: 'RAISE PEAK' },
+      { id: 'bowl', label: 'CARVE BOWL' },
+      { id: 'smooth', label: 'SMOOTH' },
+      { id: 'flatten', label: 'FLATTEN' },
+      { id: 'spire', label: '+ SPIRE' },
+      { id: 'arch', label: '+ ARCH' },
+    ];
+    const presets: Array<{ id: ForgePresetId; label: string }> = [
+      { id: 'twin-bowls', label: 'Twin Bowls' },
+      { id: 'grand-halfpipe', label: 'Halfpipe' },
+      { id: 'canyon-chute', label: 'Canyon Chute' },
+      { id: 'flat', label: 'Flat Canvas' },
+    ];
+    const biomes: BiomeKind[] = ['alpine', 'canyon', 'ocean', 'highlands', 'volcanic'];
+
+    return `
+      <div class="forge-layout">
+        <div class="card forge-canvas-wrap">
+          <canvas id="bp-forge-canvas" width="280" height="280" class="forge-canvas"></canvas>
+          <div class="forge-legend">
+            <span style="color:#26ecff">■ DS BASE</span>
+            <span style="color:#ff365d">■ BE BASE</span>
+            <span style="color:#ffb84d">■ ARCH / SPIRE</span>
+          </div>
+          <div class="btn-row" style="width:100%;justify-content:center">
+            <button type="button" class="btn primary" data-forge-test data-focus-id="btn-forge-test">TEST SKI MAP IN 3D</button>
+          </div>
+        </div>
+
+        <section class="card">
+          <h2>In-Browser Map Forge (Smooth Catmull-Rom)</h2>
+          <div class="field-pair">
+            <label class="field">
+              Arena Title
+              <input type="text" id="bp-forge-title" value="${escapeHtml(this.forgeData.title)}" maxlength="48" data-focus-id="input-forge-title" />
+            </label>
+            <label class="field">
+              Brush Size (${this.forgeBrushRadius.toFixed(1)} cells)
+              <input type="range" min="1.5" max="6.5" step="0.5" value="${this.forgeBrushRadius}" data-forge-radius data-focus-id="slider-forge-rad" />
+            </label>
+          </div>
+
+          <div class="btn-row" style="margin-bottom:8px">
+            ${tools
+              .map(
+                (t) =>
+                  `<button type="button" class="btn${this.forgeTool === t.id ? ' selected' : ''}" style="padding:5px 9px;font-size:11px" data-forge-tool="${t.id}" data-focus-id="forge-tool-${t.id}">${t.label}</button>`,
+              )
+              .join('')}
+            <button type="button" class="btn${this.forgeMirrorCtf ? ' selected' : ''}" style="padding:5px 9px;font-size:11px" data-forge-mirror data-focus-id="forge-mirror">
+              180° CTF MIRROR: ${this.forgeMirrorCtf ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          <div class="btn-row" style="margin-bottom:8px">
+            ${biomes
+              .map(
+                (bm) =>
+                  `<button type="button" class="btn${this.forgeData.biome === bm ? ' selected' : ''}" style="padding:4px 8px;font-size:10.5px" data-forge-biome="${bm}" data-focus-id="forge-biome-${bm}">${bm.toUpperCase()}</button>`,
+              )
+              .join('')}
+          </div>
+
+          <div class="btn-row" style="margin-bottom:8px">
+            ${presets
+              .map(
+                (pr) =>
+                  `<button type="button" class="btn" style="padding:4px 8px;font-size:10.5px" data-forge-preset="${pr.id}" data-focus-id="forge-preset-${pr.id}">${pr.label}</button>`,
+              )
+              .join('')}
+            <button type="button" class="btn" style="padding:4px 8px;font-size:10.5px" data-forge-clear-structs data-focus-id="forge-clear-structs">Clear Props</button>
+          </div>
+
+          <div class="btn-row" style="margin-bottom:6px">
+            <button type="button" class="btn" data-forge-export data-focus-id="btn-forge-export">EXPORT BPM1:</button>
+            <button type="button" class="btn selected" data-forge-publish data-focus-id="btn-forge-publish">PUBLISH TO ATPROTO PDS</button>
+            <button type="button" class="btn" data-forge-scan data-focus-id="btn-forge-scan">COMMUNITY MAPS</button>
+          </div>
+
+          <div class="btn-row" style="margin-bottom:6px">
+            <input type="text" id="bp-forge-code-in" value="${escapeHtml(this.forgeExportCode)}" placeholder="Exported BPM1:... code or paste to import" style="flex:1;min-width:140px;background:rgba(3,10,20,0.85);color:var(--cyan);border:1px solid rgba(56,232,255,0.28);border-radius:6px;padding:5px 8px;font-family:var(--font-mono);font-size:10.5px" />
+            <button type="button" class="btn" style="padding:5px 9px;font-size:10.5px" data-forge-import data-focus-id="btn-forge-import">IMPORT BPM1</button>
+          </div>
+
+          <p class="pack-desc" style="margin:0;color:var(--emerald)">${escapeHtml(this.forgeStatus)}</p>
+          ${
+            this.communityMaps.length > 0
+              ? `<div class="lb-table">
+                  ${this.communityMaps
+                    .slice(0, 4)
+                    .map(
+                      (cm, idx) => `
+                    <div class="lb-row">
+                      <span><strong>${escapeHtml(cm.title)}</strong> by @${escapeHtml(cm.handle.slice(0, 16))} (${cm.biome.toUpperCase()})</span>
+                      <button type="button" class="btn primary" style="padding:3px 8px;font-size:10px" data-forge-load-comm="${idx}">LOAD</button>
+                    </div>`,
+                    )
+                    .join('')}
+                 </div>`
+              : ''
+          }
+        </section>
+      </div>
+    `;
+  }
+
   private renderMultiplayerTab(): string {
     const st = this.netStatus;
     const active = st.role !== 'idle';
@@ -2153,6 +2413,7 @@ export class HudController {
         <div class="modal-tabs" role="tablist">
           <button type="button" class="btn${this.activeTab === 'play' ? ' selected' : ''}" data-menu-tab="play" data-focus-id="tab-play">PLAY &amp; LOADOUT</button>
           <button type="button" class="btn${this.activeTab === 'multiplayer' ? ' selected' : ''}" data-menu-tab="multiplayer" data-focus-id="tab-multiplayer">MULTIPLAYER${this.netStatus.role !== 'idle' ? ' ●' : ''}</button>
+          <button type="button" class="btn${this.activeTab === 'forge' ? ' selected' : ''}" data-menu-tab="forge" data-focus-id="tab-forge">MAP FORGE</button>
           <button type="button" class="btn${this.activeTab === 'controller' ? ' selected' : ''}" data-menu-tab="controller" data-focus-id="tab-controller">CONTROLLER</button>
           <button type="button" class="btn${this.activeTab === 'atproto' ? ' selected' : ''}" data-menu-tab="atproto" data-focus-id="tab-atproto">ATPROTO</button>
         </div>
@@ -2162,9 +2423,11 @@ export class HudController {
             ? this.renderPlayTab()
             : this.activeTab === 'multiplayer'
               ? this.renderMultiplayerTab()
-              : this.activeTab === 'controller'
-                ? this.renderControllerTab()
-                : this.renderAtprotoTab()
+              : this.activeTab === 'forge'
+                ? this.renderMapForgeTab()
+                : this.activeTab === 'controller'
+                  ? this.renderControllerTab()
+                  : this.renderAtprotoTab()
         }
 
         <div class="modal-footer">
@@ -2199,8 +2462,136 @@ export class HudController {
       btn.addEventListener('click', () => {
         this.stopRemapCapture();
         const t = btn.dataset.menuTab;
-        this.activeTab = t === 'multiplayer' || t === 'controller' || t === 'atproto' ? t : 'play';
+        this.activeTab =
+          t === 'multiplayer' || t === 'forge' || t === 'controller' || t === 'atproto'
+            ? t
+            : 'play';
         this.renderDialogBody(`tab-${this.activeTab}`);
+      });
+    });
+
+    // Bind live Map Forge 2D Topographic Sculpting Canvas & Controls
+    const forgeCanvas = this.dialog.querySelector<HTMLCanvasElement>('#bp-forge-canvas');
+    if (forgeCanvas) {
+      bindMapForgeCanvas(
+        forgeCanvas,
+        () => this.forgeData,
+        () => ({
+          tool: this.forgeTool,
+          radiusCells: this.forgeBrushRadius,
+          mirrorCtf: this.forgeMirrorCtf,
+        }),
+        () => {
+          this.forgeStatus = `Sculpted "${this.forgeData.title}" (${this.forgeData.structures.length} prop(s)) — ready to TEST SKI!`;
+        },
+      );
+    }
+
+    this.dialog
+      .querySelector<HTMLInputElement>('#bp-forge-title')
+      ?.addEventListener('input', (e) => {
+        this.forgeData.title = (e.target as HTMLInputElement).value.slice(0, 48);
+      });
+    this.dialog
+      .querySelector<HTMLInputElement>('[data-forge-radius]')
+      ?.addEventListener('change', (e) => {
+        this.forgeBrushRadius = Number((e.target as HTMLInputElement).value);
+        this.renderDialogBody('slider-forge-rad');
+      });
+    this.dialog.querySelectorAll<HTMLButtonElement>('[data-forge-tool]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.forgeTool = btn.dataset.forgeTool as ForgeBrushTool;
+        this.renderDialogBody(btn.dataset.focusId);
+      });
+    });
+    this.dialog.querySelector('[data-forge-mirror]')?.addEventListener('click', () => {
+      this.forgeMirrorCtf = !this.forgeMirrorCtf;
+      this.renderDialogBody('forge-mirror');
+    });
+    this.dialog.querySelectorAll<HTMLButtonElement>('[data-forge-biome]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.forgeData.biome = btn.dataset.forgeBiome as BiomeKind;
+        this.renderDialogBody(btn.dataset.focusId);
+      });
+    });
+    this.dialog.querySelectorAll<HTMLButtonElement>('[data-forge-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.forgePreset as ForgePresetId;
+        this.forgeData = createForgeTemplate(preset, this.forgeData.biome);
+        this.forgeStatus = `Loaded preset "${this.forgeData.title}"`;
+        this.renderDialogBody(btn.dataset.focusId);
+      });
+    });
+    this.dialog.querySelector('[data-forge-clear-structs]')?.addEventListener('click', () => {
+      this.forgeData.structures = [];
+      this.forgeStatus = 'Cleared custom spires & arches.';
+      this.renderDialogBody('forge-clear-structs');
+    });
+    this.dialog.querySelector('[data-forge-test]')?.addEventListener('click', () => {
+      this.callbacks.onTestForgeMap(this.forgeData);
+    });
+    this.dialog.querySelector('[data-forge-export]')?.addEventListener('click', async () => {
+      try {
+        const code = await this.callbacks.onExportForgeMap(this.forgeData);
+        this.forgeExportCode = code;
+        this.forgeStatus = `Exported BPM1: code (${code.length} chars) & saved locally!`;
+      } catch (err) {
+        this.forgeStatus = err instanceof Error ? err.message : 'Export failed';
+      }
+      this.renderDialogBody('btn-forge-export');
+    });
+    this.dialog.querySelector('[data-forge-import]')?.addEventListener('click', async () => {
+      const inp = this.dialog.querySelector<HTMLInputElement>('#bp-forge-code-in');
+      const code = inp?.value.trim() ?? '';
+      if (!code) return;
+      try {
+        this.forgeData = await this.callbacks.onImportForgeMap(code);
+        this.forgeExportCode = code;
+        this.forgeStatus = `Imported "${this.forgeData.title}" (${this.forgeData.biome.toUpperCase()})!`;
+      } catch (err) {
+        this.forgeStatus = err instanceof Error ? err.message : 'Invalid BPM1 code';
+      }
+      this.renderDialogBody('btn-forge-import');
+    });
+    this.dialog.querySelector('[data-forge-publish]')?.addEventListener('click', async () => {
+      this.forgeStatus = 'Publishing custom map to your ATProto PDS...';
+      this.renderDialogBody('btn-forge-publish');
+      try {
+        const uri = await this.callbacks.onPublishForgeMap(this.forgeData);
+        this.forgeStatus = `Published to PDS! (${uri.split('/').pop() ?? ''})`;
+      } catch (err) {
+        this.forgeStatus = err instanceof Error ? err.message : 'PDS publish failed';
+      }
+      this.renderDialogBody('btn-forge-publish');
+    });
+    this.dialog.querySelector('[data-forge-scan]')?.addEventListener('click', async () => {
+      this.forgeStatus = 'Scanning Bluesky Relay for community Map Forge arenas...';
+      this.renderDialogBody('btn-forge-scan');
+      try {
+        this.communityMaps = await this.callbacks.onScanCommunityMaps();
+        this.forgeStatus =
+          this.communityMaps.length > 0
+            ? `Found ${this.communityMaps.length} community ATProto map(s)!`
+            : 'No community maps published yet — publish the very first arena!';
+      } catch (err) {
+        this.forgeStatus = err instanceof Error ? err.message : 'Community scan failed';
+      }
+      this.renderDialogBody('btn-forge-scan');
+    });
+    this.dialog.querySelectorAll<HTMLButtonElement>('[data-forge-load-comm]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = Number(btn.dataset.forgeLoadComm);
+        const cm = this.communityMaps[idx];
+        if (!cm) return;
+        try {
+          this.forgeData = await this.callbacks.onImportForgeMap(cm.bpmCode);
+          this.forgeExportCode = cm.bpmCode;
+          this.forgeStatus = `Loaded "${cm.title}" by @${cm.handle} — click TEST SKI MAP!`;
+          this.renderDialogBody('btn-forge-test');
+        } catch (err) {
+          this.forgeStatus = err instanceof Error ? err.message : 'Failed to decode community map';
+          this.renderDialogBody('btn-forge-scan');
+        }
       });
     });
 
@@ -2299,6 +2690,11 @@ export class HudController {
       );
       this.callbacks.onUpdateBindings(next);
       this.renderDialogBody('toggle-kb-preset');
+    });
+
+    this.dialog.querySelector('[data-toggle-baseplay]')?.addEventListener('click', () => {
+      this.selection.basePlayEnabled = !this.selection.basePlayEnabled;
+      this.renderDialogBody('toggle-baseplay');
     });
 
     this.dialog.querySelector('[data-at-signin]')?.addEventListener('click', async () => {

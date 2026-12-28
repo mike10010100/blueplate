@@ -18,8 +18,11 @@ export type MapId =
   | 'sunburst-canyon'
   | 'crossfire-platforms'
   | 'raindance-basin'
-  | 'crucible-bowl';
+  | 'crucible-bowl'
+  | 'custom';
 export type BiomeKind = 'alpine' | 'canyon' | 'ocean' | 'highlands' | 'volcanic';
+export type BaseObjectKind = 'generator' | 'turret' | 'sensor' | 'inventory' | 'vpad';
+export type VehicleKind = 'grav_cycle' | 'shrike' | 'beowulf';
 export type BotDifficulty = 'rookie' | 'veteran' | 'shazbot';
 export type BotRole = 'capper' | 'chaser' | 'duelist' | 'hof';
 
@@ -37,6 +40,7 @@ export interface PlayerInput {
   packActivate: boolean;
   weaponSlot: 0 | 1;
   throwFlag: boolean;
+  interact?: boolean;
 }
 
 export function neutralInput(yaw = 0, pitch = 0): PlayerInput {
@@ -54,6 +58,7 @@ export function neutralInput(yaw = 0, pitch = 0): PlayerInput {
     packActivate: false,
     weaponSlot: 0,
     throwFlag: false,
+    interact: false,
   };
 }
 
@@ -163,6 +168,8 @@ export interface PlayerState {
   alive: boolean;
   respawnTimer: number;
   carryingFlagTeam: TeamId | null;
+  vehicleId?: number | null;
+  lastResupplySec?: number;
   kills: number;
   deaths: number;
   bluePlates: number;
@@ -231,6 +238,45 @@ export interface TargetDrone {
   respawnTimer: number;
 }
 
+export interface BaseObjectState {
+  id: number;
+  team: TeamId;
+  kind: BaseObjectKind;
+  label: string;
+  pos: Vec3;
+  radius: number;
+  hp: number;
+  maxHp: number;
+  destructible: boolean;
+  powered: boolean;
+  yaw: number;
+  pitch: number;
+  fireCooldown: number;
+  autoRecoverTimer: number;
+}
+
+export interface VehicleState {
+  id: number;
+  team: TeamId;
+  kind: VehicleKind;
+  pos: Vec3;
+  vel: Vec3;
+  yaw: number;
+  pitch: number;
+  roll: number;
+  radius: number;
+  hp: number;
+  maxHp: number;
+  energy: number;
+  maxEnergy: number;
+  driverId: number | null;
+  fireCooldown: number;
+  alive: boolean;
+  respawnTimer: number;
+  spawnPos: Vec3;
+  spawnYaw: number;
+}
+
 export interface SimEvent {
   type:
     | 'explosion'
@@ -243,7 +289,13 @@ export interface SimEvent {
     | 'flag_cap'
     | 'weapon_fire'
     | 'thrust_dash'
-    | 'vgs';
+    | 'vgs'
+    | 'base_destroyed'
+    | 'base_repaired'
+    | 'resupply'
+    | 'vehicle_enter'
+    | 'vehicle_exit'
+    | 'vehicle_destroyed';
   timeSec: number;
   pos?: Vec3;
   colorHex?: number;

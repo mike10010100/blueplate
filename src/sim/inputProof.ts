@@ -22,6 +22,7 @@ const MAP_IDS: readonly MapId[] = [
   'crossfire-platforms',
   'raindance-basin',
   'crucible-bowl',
+  'custom',
 ];
 const ARMOR_IDS: readonly ArmorClassId[] = ['light', 'medium', 'heavy'];
 const PACK_IDS: readonly PackId[] = ['downjet', 'energy', 'thrust', 'shield'];
