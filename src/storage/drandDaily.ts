@@ -58,6 +58,7 @@ export async function fetchDrandDailyRoute(nowDate = new Date()): Promise<DailyR
   const beacon = await fetchDailyDrandBeacon({
     nowMs: nowDate.getTime(),
     cacheKey: DAILY_DRAND_CACHE_KEY,
+    mirrors: ['https://api.drand.sh', 'https://drand.cloudflare.com'],
     timeoutMs: 3500,
   });
   return buildChallengeFromHex(

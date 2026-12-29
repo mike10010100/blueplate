@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { DetRng } from '../sim/detMath';
 import type { MapDefinition, StaticBox } from '../sim/types';
+import { getContactShadowTexture } from './models';
 import { createFacetAlloyMaterial } from './shaders';
 
 export interface AnimatedWorldProps {
@@ -23,19 +24,25 @@ export function buildKatabaticWorldProps(
   const holoRings: THREE.Object3D[] = [];
 
   const alloyDark = createFacetAlloyMaterial({
-    color: 0x223347,
+    color: 0x354d69,
     metallic: 0.48,
-    specStrength: 0.55,
+    specStrength: 0.62,
+    rimStrength: 0.42,
+    panelScale: 0.22,
   });
   const alloyLight = createFacetAlloyMaterial({
-    color: 0x627c98,
-    metallic: 0.38,
-    specStrength: 0.52,
+    color: 0x9ab5d1,
+    metallic: 0.42,
+    specStrength: 0.68,
+    rimStrength: 0.48,
+    panelScale: 0.25,
   });
   const alloyMid = createFacetAlloyMaterial({
-    color: 0x354b66,
-    metallic: 0.42,
-    specStrength: 0.48,
+    color: 0x587394,
+    metallic: 0.44,
+    specStrength: 0.58,
+    rimStrength: 0.4,
+    panelScale: 0.24,
   });
 
   // 1. Sculpted Architectural Structures matching collision AABBs
@@ -334,8 +341,20 @@ function buildInstancedPines(parent: THREE.Object3D, map: MapDefinition): void {
   const mTier1 = new THREE.InstancedMesh(tier1Geo, foliageMat, count);
   const mTier2 = new THREE.InstancedMesh(tier2Geo, foliageMat, count);
   const mCap = new THREE.InstancedMesh(capGeo, snowCapMat, count);
+  const shadowGeo = new THREE.PlaneGeometry(8.8, 8.8);
+  shadowGeo.rotateX(-Math.PI / 2);
+  const shadowMat = new THREE.MeshBasicMaterial({
+    map: getContactShadowTexture(),
+    transparent: true,
+    opacity: 0.72,
+    depthWrite: false,
+  });
+  const mShadow = new THREE.InstancedMesh(shadowGeo, shadowMat, count);
 
   const dummy = new THREE.Object3D();
+  const upVec = new THREE.Vector3(0, 1, 0);
+  const tmpNorm = new THREE.Vector3();
+  const tmpQuat = new THREE.Quaternion();
   for (let i = 0; i < count; i++) {
     const p = positions[i];
     dummy.rotation.set(0, p.rot, 0);
@@ -356,8 +375,17 @@ function buildInstancedPines(parent: THREE.Object3D, map: MapDefinition): void {
     dummy.position.set(p.x, p.y + 11.4 * p.scale, p.z);
     dummy.updateMatrix();
     mCap.setMatrixAt(i, dummy.matrix);
+
+    const sn = map.normalAt(p.x, p.z);
+    tmpNorm.set(sn.x, sn.y, sn.z).normalize();
+    tmpQuat.setFromUnitVectors(upVec, tmpNorm);
+    dummy.quaternion.copy(tmpQuat);
+    dummy.position.set(p.x + sn.x * 0.16, p.y + sn.y * 0.16, p.z + sn.z * 0.16);
+    dummy.scale.setScalar(p.scale);
+    dummy.updateMatrix();
+    mShadow.setMatrixAt(i, dummy.matrix);
   }
-  parent.add(mTrunk, mTier1, mTier2, mCap);
+  parent.add(mShadow, mTrunk, mTier1, mTier2, mCap);
 }
 
 function buildInstancedRocks(parent: THREE.Object3D, map: MapDefinition): void {
@@ -418,17 +446,24 @@ function buildDistantMountainRing(parent: THREE.Object3D, map: MapDefinition): v
   const subPeaksPerCluster = 3;
   const total = clusters * subPeaksPerCluster;
 
-  const peakGeo = new THREE.ConeGeometry(1, 1, 7);
+  // Subdivided multi-ridge massif geometry so distant peaks look carved & alpine (not origami pyramids!)
+  const peakGeo = new THREE.ConeGeometry(1, 1, 14, 4);
   const pos = peakGeo.attributes.position as THREE.BufferAttribute;
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i);
     const y = pos.getY(i);
     const z = pos.getZ(i);
-    if (y < 0.45) {
+    if (y < 0.48) {
       const ang = Math.atan2(z, x);
-      const ridge = 1.0 + 0.24 * Math.sin(ang * 3.0 + 0.7) + 0.14 * Math.cos(ang * 5.0);
-      pos.setX(i, x * ridge);
-      pos.setZ(i, z * ridge);
+      const hFactor = 0.5 - y; // 0 near apex, 1 at base
+      const ridge =
+        1.0 +
+        0.26 * Math.sin(ang * 3.0 + 0.7) +
+        0.18 * Math.cos(ang * 5.0 - 0.4) +
+        0.11 * Math.sin(ang * 7.0 + y * 5.0);
+      const shoulder = 1.0 + 0.16 * Math.sin(hFactor * Math.PI) * Math.cos(ang * 4.0);
+      pos.setX(i, x * ridge * shoulder);
+      pos.setZ(i, z * ridge * shoulder);
     }
   }
   peakGeo.computeVertexNormals();

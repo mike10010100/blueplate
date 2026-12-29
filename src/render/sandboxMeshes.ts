@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { BaseObjectState, VehicleState } from '../sim/types';
+import { getContactShadowTexture } from './models';
 import { createFacetAlloyMaterial } from './shaders';
 
 export interface BaseObjectVisual {
@@ -15,6 +16,7 @@ export interface VehicleVisual {
   group: THREE.Group;
   thrusterGlow: THREE.Group;
   turretHead?: THREE.Group;
+  contactShadow: THREE.Mesh;
 }
 
 /**
@@ -30,14 +32,16 @@ export function buildBaseObjectVisual(obj: BaseObjectState): BaseObjectVisual {
   const isDs = obj.team === 0;
   const activeColor = isDs ? 0x26ecff : 0xff365d;
   const darkMat = createFacetAlloyMaterial({
-    color: isDs ? 0x1b3048 : 0x261a24,
+    color: isDs ? 0x2d4a6b : 0x3a2433,
     metallic: 0.52,
-    specStrength: 0.58,
+    specStrength: 0.64,
+    panelScale: 0.55,
   });
   const lightMat = createFacetAlloyMaterial({
-    color: isDs ? 0x6f94b8 : 0x8f4656,
-    metallic: 0.42,
-    specStrength: 0.62,
+    color: isDs ? 0x8eb4d6 : 0xb55a6d,
+    metallic: 0.44,
+    specStrength: 0.7,
+    panelScale: 0.6,
   });
   const glowMat = new THREE.MeshBasicMaterial({ color: activeColor });
 
@@ -150,6 +154,21 @@ export function buildBaseObjectVisual(obj: BaseObjectState): BaseObjectVisual {
     g.add(arrow);
   }
 
+  // Soft ground contact shadow grounding every base structure onto the terrain
+  const shadowRad = obj.kind === 'vpad' ? 16.0 : obj.kind === 'generator' ? 9.5 : 6.8;
+  const baseShadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(shadowRad, shadowRad),
+    new THREE.MeshBasicMaterial({
+      map: getContactShadowTexture(),
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    }),
+  );
+  baseShadow.rotation.x = -Math.PI / 2;
+  baseShadow.position.y = 0.08;
+  g.add(baseShadow);
+
   return { group: g, glowMat, activeColor, turretHead, radarDish, coreMesh };
 }
 
@@ -161,15 +180,21 @@ export function buildVehicleVisual(v: VehicleState): VehicleVisual {
   const isDs = v.team === 0;
   const accent = isDs ? 0x26ecff : 0xff365d;
   const hullMat = createFacetAlloyMaterial({
-    color: isDs ? 0x1a3b5c : 0x231720,
-    metallic: 0.55,
-    specStrength: 0.68,
+    color: isDs ? 0x2b557d : 0x331f2d,
+    metallic: 0.56,
+    specStrength: 0.74,
+    rimColor: isDs ? 0x52f2ff : 0xff4c66,
+    rimStrength: 0.55,
+    panelScale: 0.65,
   });
   const plateMat = createFacetAlloyMaterial({
-    color: isDs ? 0xbcdbf2 : 0xd62b4a,
-    emissive: isDs ? 0x051828 : 0x3b0612,
-    metallic: 0.38,
-    specStrength: 0.7,
+    color: isDs ? 0xd0e8fc : 0xe33052,
+    emissive: isDs ? 0x061c30 : 0x450816,
+    metallic: 0.4,
+    specStrength: 0.76,
+    rimColor: isDs ? 0x52f2ff : 0xff4c66,
+    rimStrength: 0.65,
+    panelScale: 0.75,
   });
   const glowMat = new THREE.MeshBasicMaterial({ color: accent });
   const thrusterGlow = new THREE.Group();
@@ -302,5 +327,17 @@ export function buildVehicleVisual(v: VehicleState): VehicleVisual {
     g.add(thrusterGlow);
   }
 
-  return { group: g, thrusterGlow, turretHead };
+  const shSize = v.kind === 'grav_cycle' ? 6.2 : v.kind === 'shrike' ? 10.5 : 9.8;
+  const contactShadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(shSize, shSize),
+    new THREE.MeshBasicMaterial({
+      map: getContactShadowTexture(),
+      transparent: true,
+      opacity: 0.8,
+      depthWrite: false,
+    }),
+  );
+  contactShadow.rotation.x = -Math.PI / 2;
+
+  return { group: g, thrusterGlow, turretHead, contactShadow };
 }

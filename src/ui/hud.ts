@@ -266,6 +266,8 @@ export class HudController {
 
   // Cached HUD DOM nodes
   private elTacticalLayer!: HTMLElement;
+  private elLeadTether!: SVGLineElement;
+  private elInheritTether!: SVGLineElement;
   private elDmgLayer!: HTMLElement;
   private tacticalNodes = new Map<string, HTMLElement>();
   private elRadarCanvas!: HTMLCanvasElement;
@@ -482,10 +484,9 @@ export class HudController {
     this.renderVgsFeed();
   }
 
-  ingestEvents(events: readonly SimEvent[], world: GameWorld): void {
+  ingestEvents(events: readonly SimEvent[], world: GameWorld, now = performance.now()): void {
     const human = world.getHuman();
     const humanId = human.id;
-    const now = performance.now();
 
     for (const ev of events) {
       if (ev.type === 'hit' && ev.actorId === humanId && ev.targetId !== humanId) {
@@ -673,10 +674,11 @@ export class HudController {
     projectWorld?: WorldPointProjector,
     tt?: TimeTrialHudSnapshot,
     ghostRadarPos?: { x: number; z: number } | null,
+    frameNowMs?: number,
   ): void {
     const p = world.getHuman();
     const speedKmh = Math.round(len3(p.vel.x, p.vel.y, p.vel.z) * MS_TO_KMH);
-    const now = performance.now();
+    const now = frameNowMs ?? performance.now();
 
     // Prune expired recently-damaged trackers
     for (const [id, exp] of this.recentlyDamagedEntities) {
@@ -725,9 +727,20 @@ export class HudController {
       }
     }
 
-    // Tribes: Ascend 4-tick X-hitmarker flash + crosshair burst damage number + directional incoming arc!
+    // Weapon-adaptive Tribes reticle + 4-tick X-hitmarker flash + burst damage number!
+    const activeWepId = p.weapons[p.activeSlot];
+    const activeSpec = WEAPONS[activeWepId];
+    const wepReticleCls = activeWepId.includes('spinfusor')
+      ? 'wep-fusor'
+      : activeWepId === 'chaingun'
+        ? 'wep-chain'
+        : activeWepId === 'bxt_sniper'
+          ? 'wep-rail'
+          : 'wep-arc';
     const flashing = now < this.hitFlashUntil;
-    this.elCrosshair.className = flashing ? `crosshair ${this.hitFlashKind}` : 'crosshair';
+    this.elCrosshair.className = flashing
+      ? `crosshair ${wepReticleCls} ${this.hitFlashKind}`
+      : `crosshair ${wepReticleCls}`;
 
     if (now < this.hitBurstUntil && this.hitBurstDmg > 0) {
       this.elHitDmg.textContent = `+${this.hitBurstDmg}`;
@@ -759,7 +772,6 @@ export class HudController {
       this.elKillConfirm.className = 'kill-confirm-banner';
     }
 
-    const activeSpec = WEAPONS[p.weapons[p.activeSlot]];
     if (p.fireCooldown > 0.02 && activeSpec.fireIntervalSec >= 0.45) {
       const pct = Math.max(
         0,
@@ -1213,6 +1225,9 @@ export class HudController {
 
   private updateTacticalMarkers(markers: readonly TacticalScreenMarker[], now: number): void {
     const seen = new Set<string>();
+    let hasLeadTether = false;
+    let hasInheritTether = false;
+
     for (let i = 0; i < markers.length; i++) {
       const m = markers[i];
       seen.add(m.id);
@@ -1229,9 +1244,37 @@ export class HudController {
       el.style.top = `${(m.sy * 100).toFixed(2)}%`;
 
       if (m.kind === 'lead') {
-        el.className = 'iff-marker iff-lead';
-        if (!el.firstChild) {
-          el.innerHTML = '<div class="lead-ring"><div class="lead-dot"></div></div>';
+        const lockedCls = m.lockedOn ? ' locked' : '';
+        el.className = `iff-marker iff-lead${lockedCls}`;
+        el.innerHTML = `<div class="lead-ring"><div class="lead-dot"></div></div><div class="lead-tag">${m.lockedOn ? 'LOCK' : 'LEAD'}</div>`;
+        if (m.anchorSx !== undefined && m.anchorSy !== undefined) {
+          hasLeadTether = true;
+          this.elLeadTether.setAttribute('x1', (m.anchorSx * 1000).toFixed(1));
+          this.elLeadTether.setAttribute('y1', (m.anchorSy * 1000).toFixed(1));
+          this.elLeadTether.setAttribute('x2', (m.sx * 1000).toFixed(1));
+          this.elLeadTether.setAttribute('y2', (m.sy * 1000).toFixed(1));
+          this.elLeadTether.setAttribute(
+            'class',
+            m.lockedOn ? 'tether-lead locked' : 'tether-lead',
+          );
+        }
+        continue;
+      }
+
+      if (m.kind === 'inherit') {
+        const splashCls = m.lockedOn ? ' splash-lock' : '';
+        el.className = `iff-marker iff-inherit${splashCls}`;
+        el.innerHTML = `<div class="inherit-diamond"></div>${m.label ? `<div class="inherit-tag">${escapeHtml(m.label)}</div>` : ''}`;
+        if (m.anchorSx !== undefined && m.anchorSy !== undefined) {
+          hasInheritTether = true;
+          this.elInheritTether.setAttribute('x1', (m.anchorSx * 1000).toFixed(1));
+          this.elInheritTether.setAttribute('y1', (m.anchorSy * 1000).toFixed(1));
+          this.elInheritTether.setAttribute('x2', (m.sx * 1000).toFixed(1));
+          this.elInheritTether.setAttribute('y2', (m.sy * 1000).toFixed(1));
+          this.elInheritTether.setAttribute(
+            'class',
+            m.lockedOn ? 'tether-inherit splash-lock' : 'tether-inherit',
+          );
         }
         continue;
       }
@@ -1253,11 +1296,15 @@ export class HudController {
           : '';
         el.innerHTML = `${arrow}<div class="iff-flag-tag">${escapeHtml(m.label)} · ${m.distM}m</div>`;
       } else {
-        // Enemy or Practice Drone — progressive LOD + ALWAYS reveal HP bar on recently-hit targets!
+        // Enemy or Practice Drone — progressive LOD; skip redundant name banner if already in top Target-Lock card!
         const hpW = Math.round(m.hpRatio * 100);
         const hpCls = hpW <= 30 ? ' low' : hpW <= 60 ? ' mid' : '';
         const recentlyHit =
           m.entityId !== undefined && (this.recentlyDamagedEntities.get(m.entityId) ?? 0) > now;
+        const shownInTopCard =
+          m.entityId !== undefined &&
+          this.lockedTargetId === m.entityId &&
+          this.elTargetCard.classList.contains('show');
         if (m.offscreen) {
           const deg = ((m.edgeAngleRad * 180) / Math.PI + 90).toFixed(1);
           el.innerHTML = `
@@ -1266,8 +1313,9 @@ export class HudController {
           `;
         } else if (m.distM > 260 && !m.carryingFlag && !recentlyHit) {
           el.innerHTML = '<div class="iff-diamond far"></div>';
-        } else if (m.distM > 140 && !m.carryingFlag && !recentlyHit) {
+        } else if (shownInTopCard || (m.distM > 140 && !m.carryingFlag && !recentlyHit)) {
           el.innerHTML = `
+            ${m.carryingFlag ? '<div class="iff-carrier-badge">FLAG CARRIER</div>' : ''}
             <div class="iff-dist enemy">${m.distM}m</div>
             <div class="iff-hp-track"><div class="iff-hp-fill${hpCls}" style="width:${hpW}%"></div></div>
             <div class="iff-diamond"></div>
@@ -1282,6 +1330,9 @@ export class HudController {
         }
       }
     }
+
+    this.elLeadTether.style.display = hasLeadTether ? '' : 'none';
+    this.elInheritTether.style.display = hasInheritTether ? '' : 'none';
 
     for (const [id, el] of this.tacticalNodes) {
       if (!seen.has(id)) {
@@ -1475,13 +1526,23 @@ export class HudController {
   private mountHud(): void {
     this.hudRoot.innerHTML = `
       <div class="dmg-vignette" id="bp-dmg-vignette"></div>
+      <svg class="tether-svg" id="bp-tether-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">
+        <line id="bp-lead-tether" class="tether-lead" style="display:none" x1="500" y1="500" x2="500" y2="500"></line>
+        <line id="bp-inherit-tether" class="tether-inherit" style="display:none" x1="500" y1="500" x2="500" y2="500"></line>
+      </svg>
       <div class="tactical-layer" id="bp-tactical-layer"></div>
       <div class="dmg-layer" id="bp-dmg-layer"></div>
 
       <div class="dmg-arc" id="bp-dmg-arc"></div>
 
-      <div class="crosshair" id="bp-crosshair">
+      <div class="crosshair wep-fusor" id="bp-crosshair">
         <div class="crosshair-ring"></div>
+        <div class="crosshair-ticks">
+          <span class="ch-t ch-l"></span>
+          <span class="ch-t ch-r"></span>
+          <span class="ch-t ch-b1"></span>
+          <span class="ch-t ch-b2"></span>
+        </div>
         <div class="crosshair-dot"></div>
         <div class="crosshair-hitmarker">
           <span class="hm-tick hm-tl"></span>
@@ -1575,6 +1636,8 @@ export class HudController {
     `;
 
     this.elTacticalLayer = this.hudRoot.querySelector('#bp-tactical-layer') as HTMLElement;
+    this.elLeadTether = this.hudRoot.querySelector('#bp-lead-tether') as SVGLineElement;
+    this.elInheritTether = this.hudRoot.querySelector('#bp-inherit-tether') as SVGLineElement;
     this.elDmgLayer = this.hudRoot.querySelector('#bp-dmg-layer') as HTMLElement;
     this.elRadarCanvas = this.hudRoot.querySelector('#bp-radar') as HTMLCanvasElement;
     this.radarCtx = this.elRadarCanvas.getContext('2d');

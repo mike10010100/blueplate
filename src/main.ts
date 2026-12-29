@@ -926,11 +926,11 @@ window.__BLUEPLATE__ = {
     h.pitch = aimPitch;
     input.setLookAngles(h.yaw, aimPitch);
     const dir = forwardFromYawPitch(h.yaw, aimPitch);
-    const dist = 13;
+    const dist = 14;
     const tx = h.pos.x + dir.x * dist;
     const tz = h.pos.z + dir.z * dist;
     const aimY = h.pos.y + 1.65 + dir.y * dist;
-    const ty = Math.max(world.map.heightAt(tx, tz) + 2.2, aimY - 1.0);
+    const ty = Math.max(world.map.heightAt(tx, tz) + 2.2, aimY - 1.05);
     enemy.pos = { x: tx, y: ty, z: tz };
     enemy.vel = { x: h.vel.x * 0.5, y: h.vel.y * 0.5 + 1.2, z: h.vel.z * 0.5 };
     enemy.grounded = false;
@@ -1006,7 +1006,7 @@ function frame(nowMs: number): void {
       const summary = timeTrial.recordPostStep(h, events);
 
       renderer.ingestEvents(events, h.id);
-      hud.ingestEvents(events, world);
+      hud.ingestEvents(events, world, nowMs);
       haptics.ingestEvents(events, h, nowMs);
       dispatchSoundEvents(events, h);
 
@@ -1025,7 +1025,7 @@ function frame(nowMs: number): void {
       }
 
       renderer.ingestEvents(events, h.id);
-      hud.ingestEvents(events, world);
+      hud.ingestEvents(events, world, nowMs);
       haptics.ingestEvents(events, h, nowMs);
       dispatchSoundEvents(events, h);
     }
@@ -1112,6 +1112,7 @@ function frame(nowMs: number): void {
     (x, y, z) => renderer.projectWorldPoint(x, y, z),
     ttSnapshot,
     ghostSample ? { x: ghostSample.x, z: ghostSample.z } : null,
+    nowMs,
   );
 
   requestAnimationFrame(frame);
