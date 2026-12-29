@@ -37,9 +37,6 @@ export interface PlayerVisualRig {
   skiGlowL: THREE.Mesh;
   skiGlowR: THREE.Mesh;
   contactShadow: THREE.Mesh;
-  dropLine: THREE.Line;
-  dropLineAttr: THREE.BufferAttribute;
-  dropRing: THREE.Mesh;
 }
 
 export interface ViewmodelRig {
@@ -261,37 +258,6 @@ export function buildPlayerVisualRig(p: PlayerState): PlayerVisualRig {
   );
   contactShadow.rotation.x = -Math.PI / 2;
 
-  // Vertical altitude drop-tether + ground landing ring for airborne enemies (instant height-above-ground perception!)
-  const dropLineAttr = new THREE.BufferAttribute(new Float32Array(6), 3);
-  dropLineAttr.setUsage(THREE.DynamicDrawUsage);
-  const dropGeo = new THREE.BufferGeometry();
-  dropGeo.setAttribute('position', dropLineAttr);
-  const dropLine = new THREE.Line(
-    dropGeo,
-    new THREE.LineBasicMaterial({
-      color: accentHex,
-      transparent: true,
-      opacity: 0.42,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    }),
-  );
-  dropLine.frustumCulled = false;
-  dropLine.visible = false;
-
-  const dropRing = new THREE.Mesh(
-    new THREE.RingGeometry(0.9, 1.0, 24),
-    new THREE.MeshBasicMaterial({
-      color: accentHex,
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 0.44,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    }),
-  );
-  dropRing.visible = false;
-
   return {
     group: g,
     armorClass: p.armorClass,
@@ -302,9 +268,6 @@ export function buildPlayerVisualRig(p: PlayerState): PlayerVisualRig {
     skiGlowL,
     skiGlowR,
     contactShadow,
-    dropLine,
-    dropLineAttr,
-    dropRing,
   };
 }
 

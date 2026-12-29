@@ -115,6 +115,7 @@ export class VfxEngine {
   private readonly explosionDomeGeo = new THREE.SphereGeometry(1, 20, 14);
   private readonly explosionRingGeo = new THREE.RingGeometry(0.84, 1.0, 32);
   private jetTrails = new Map<number, JetTrailBuffer>();
+  private projTrails = new Map<number, JetTrailBuffer>();
   private elapsedSec = 0;
 
   // Camera-relative wind snow streaks
@@ -302,17 +303,65 @@ export class VfxEngine {
     return tb;
   }
 
+  private getOrCreateProjTrail(projId: number): JetTrailBuffer {
+    let tb = this.projTrails.get(projId);
+    if (!tb) {
+      const geo = new THREE.BufferGeometry();
+      const posAttr = new THREE.BufferAttribute(new Float32Array(MAX_TRAIL_POINTS * 3), 3);
+      const colAttr = new THREE.BufferAttribute(new Float32Array(MAX_TRAIL_POINTS * 3), 3);
+      posAttr.setUsage(THREE.DynamicDrawUsage);
+      colAttr.setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute('position', posAttr);
+      geo.setAttribute('color', colAttr);
+      geo.setDrawRange(0, 0);
+      const mat = new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.94,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const line = new THREE.Line(geo, mat);
+      line.frustumCulled = false;
+      this.scene.add(line);
+      tb = { line, posAttr, colAttr, points: [], lastEmitTime: -10 };
+      this.projTrails.set(projId, tb);
+    }
+    return tb;
+  }
+
   emitTrails(
     projectiles: readonly ProjectileState[],
     players: readonly PlayerState[],
     humanId = -1,
     thirdPerson = false,
   ): void {
-    // 1. Silky luminous plasma comet trails behind EVERY projectile!
+    // 1. Crisp Tribes: Ascend continuous luminous projectile plasma ribbons + soft sparks!
+    const activeProjIds = new Set<number>();
     for (let i = 0; i < projectiles.length; i++) {
       const pr = projectiles[i];
+      activeProjIds.add(pr.id);
       const col = new THREE.Color(pr.colorHex);
-      const subSteps = pr.discShape ? 3 : pr.weaponId === 'fusion_mortar' ? 2 : 1;
+      const tr = Math.min(1, col.r + 0.22);
+      const tg = Math.min(1, col.g + 0.22);
+      const tbCol = Math.min(1, col.b + 0.22);
+
+      // Continuous ribbon wake behind every fired disc, mortar, bolt & chaingun tracer
+      const pTrail = this.getOrCreateProjTrail(pr.id);
+      pTrail.points.push({
+        x: pr.pos.x,
+        y: pr.pos.y,
+        z: pr.pos.z,
+        r: tr,
+        g: tg,
+        b: tbCol,
+        age: 0,
+      });
+      if (pTrail.points.length > MAX_TRAIL_POINTS) {
+        pTrail.points.shift();
+      }
+
+      const subSteps = pr.discShape ? 2 : pr.weaponId === 'fusion_mortar' ? 2 : 1;
       for (let s = 0; s < subSteps; s++) {
         const back = s * 0.008;
         this.spawnParticle({
@@ -323,13 +372,21 @@ export class VfxEngine {
           vy: -pr.vel.y * 0.02,
           vz: -pr.vel.z * 0.02,
           age: s * 0.012,
-          maxAge: pr.discShape ? 0.42 : pr.weaponId === 'chaingun' ? 0.14 : 0.36,
-          size: pr.discShape ? 1.25 : pr.weaponId === 'fusion_mortar' ? 1.45 : 0.56,
-          r: Math.min(1, col.r + (s === 0 ? 0.25 : 0)),
-          g: Math.min(1, col.g + (s === 0 ? 0.25 : 0)),
-          b: Math.min(1, col.b + (s === 0 ? 0.25 : 0)),
+          maxAge: pr.discShape ? 0.34 : pr.weaponId === 'chaingun' ? 0.14 : 0.32,
+          size: pr.discShape ? 1.05 : pr.weaponId === 'fusion_mortar' ? 1.3 : 0.52,
+          r: tr,
+          g: tg,
+          b: tbCol,
           gravity: 0,
         });
+      }
+    }
+    for (const [id, tb] of this.projTrails) {
+      if (!activeProjIds.has(id) && tb.points.length === 0) {
+        this.scene.remove(tb.line);
+        tb.line.geometry.dispose();
+        (tb.line.material as THREE.Material).dispose();
+        this.projTrails.delete(id);
       }
     }
 
@@ -455,37 +512,41 @@ export class VfxEngine {
     this.pSizeAttr.needsUpdate = true;
     this.pAlphaAttr.needsUpdate = true;
 
-    // 2. Update persistent jetpack contrail ribbons
-    for (const tb of this.jetTrails.values()) {
-      for (let i = tb.points.length - 1; i >= 0; i--) {
-        tb.points[i].age += dt;
-        if (tb.points[i].age >= 0.72) {
-          tb.points.splice(i, 1);
+    // 2. Update persistent jetpack contrail ribbons & fired projectile plasma wakes
+    const updateTrailMap = (map: Map<number, JetTrailBuffer>, maxLifeSec: number): void => {
+      for (const tb of map.values()) {
+        for (let i = tb.points.length - 1; i >= 0; i--) {
+          tb.points[i].age += dt;
+          if (tb.points[i].age >= maxLifeSec) {
+            tb.points.splice(i, 1);
+          }
         }
+        const n = tb.points.length;
+        if (n < 2) {
+          tb.line.visible = false;
+          continue;
+        }
+        tb.line.visible = true;
+        const posArr = tb.posAttr.array as Float32Array;
+        const colArr = tb.colAttr.array as Float32Array;
+        for (let i = 0; i < n; i++) {
+          const pt = tb.points[i];
+          const life = Math.max(0, 1 - pt.age / maxLifeSec);
+          const taper = (i / (n - 1)) * life;
+          posArr[i * 3] = pt.x;
+          posArr[i * 3 + 1] = pt.y;
+          posArr[i * 3 + 2] = pt.z;
+          colArr[i * 3] = pt.r * taper;
+          colArr[i * 3 + 1] = pt.g * taper;
+          colArr[i * 3 + 2] = pt.b * taper;
+        }
+        tb.line.geometry.setDrawRange(0, n);
+        tb.posAttr.needsUpdate = true;
+        tb.colAttr.needsUpdate = true;
       }
-      const n = tb.points.length;
-      if (n < 2) {
-        tb.line.visible = false;
-        continue;
-      }
-      tb.line.visible = true;
-      const posArr = tb.posAttr.array as Float32Array;
-      const colArr = tb.colAttr.array as Float32Array;
-      for (let i = 0; i < n; i++) {
-        const pt = tb.points[i];
-        const life = Math.max(0, 1 - pt.age / 0.72);
-        const taper = (i / (n - 1)) * life;
-        posArr[i * 3] = pt.x;
-        posArr[i * 3 + 1] = pt.y;
-        posArr[i * 3 + 2] = pt.z;
-        colArr[i * 3] = pt.r * taper;
-        colArr[i * 3 + 1] = pt.g * taper;
-        colArr[i * 3 + 2] = pt.b * taper;
-      }
-      tb.line.geometry.setDrawRange(0, n);
-      tb.posAttr.needsUpdate = true;
-      tb.colAttr.needsUpdate = true;
-    }
+    };
+    updateTrailMap(this.jetTrails, 0.72);
+    updateTrailMap(this.projTrails, 0.42);
 
     // 3. Update hollow Fresnel explosions & dynamic point lights
     for (let i = this.explosions.length - 1; i >= 0; i--) {

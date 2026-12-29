@@ -14,12 +14,6 @@ import type {
 import { VEHICLE_SPECS } from '../sim/vehicles';
 import type { GameWorld } from '../sim/world';
 import {
-  type BallisticPreviewResult,
-  BallisticPreviewVisual,
-  computeBallisticPreview,
-  solveBallisticLead,
-} from './ballistics';
-import {
   buildPlayerVisualRig,
   buildViewmodelRig,
   type PlayerVisualRig,
@@ -45,9 +39,7 @@ export interface TacticalScreenMarker {
     | 'flag-rabbit'
     | 'ghost'
     | 'base'
-    | 'vehicle'
-    | 'lead'
-    | 'inherit';
+    | 'vehicle';
   label: string;
   distM: number;
   hp: number;
@@ -59,11 +51,6 @@ export interface TacticalScreenMarker {
   sy: number;
   offscreen: boolean;
   edgeAngleRad: number;
-  /** Optional anchor screen coords (e.g. enemy position for lead-pip tether line). */
-  anchorSx?: number;
-  anchorSy?: number;
-  /** True when crosshair is aligned with lead pip OR enemy sits inside splash impact zone. */
-  lockedOn?: boolean;
 }
 
 import {
@@ -127,8 +114,6 @@ export class BlueplateRenderer {
   private contextLost = false;
   private currentMapId: MapId;
   private vfx: VfxEngine;
-  private ballisticVisual: BallisticPreviewVisual;
-  private lastBallisticPreview: BallisticPreviewResult | null = null;
   private worldProps!: AnimatedWorldProps;
   private skyMat!: THREE.ShaderMaterial;
   private skyMesh!: THREE.Mesh;
@@ -264,7 +249,6 @@ export class BlueplateRenderer {
     this.buildTerrain(map);
     this.worldProps = buildKatabaticWorldProps(this.scene, map);
     this.vfx = new VfxEngine(this.scene);
-    this.ballisticVisual = new BallisticPreviewVisual(this.scene);
 
     this.flagMeshes = [this.buildFlagMesh(0), this.buildFlagMesh(1)];
     this.rabbitFlagMesh = this.buildRabbitFlagMesh();
@@ -867,17 +851,17 @@ export class BlueplateRenderer {
       );
     }
 
-    // 3. Sync Sculpted Exo-Suit Player Rigs, Ground Contact Shadows & Airborne Enemy Altitude Drop-Lines!
+    // 3. Sync Sculpted Exo-Suit Player Rigs & Natural Ground Contact Shadows
     const activePlayerIds = new Set<number>();
     for (const p of world.players) {
       activePlayerIds.add(p.id);
       let rig = this.playerRigs.get(p.id);
       if (!rig || rig.armorClass !== p.armorClass || rig.team !== p.team) {
         if (rig) {
-          this.scene.remove(rig.group, rig.contactShadow, rig.dropLine, rig.dropRing);
+          this.scene.remove(rig.group, rig.contactShadow);
         }
         rig = buildPlayerVisualRig(p);
-        this.scene.add(rig.group, rig.contactShadow, rig.dropLine, rig.dropRing);
+        this.scene.add(rig.group, rig.contactShadow);
         this.playerRigs.set(p.id, rig);
       }
 
@@ -922,44 +906,13 @@ export class BlueplateRenderer {
             0.84,
           );
         }
-
-        // Airborne enemy vertical altitude drop-tether (lets you judge exact height above ground for splash shots!)
-        const isEnemy = world.config.mode === 'rabbit' ? p.id !== human.id : p.team !== human.team;
-        const camDist = len3(
-          p.pos.x - this.camera.position.x,
-          p.pos.y - this.camera.position.y,
-          p.pos.z - this.camera.position.z,
-        );
-        const showDrop = isEnemy && alt > 2.6 && alt < 65 && camDist < 170;
-        rig.dropLine.visible = showDrop;
-        rig.dropRing.visible = showDrop;
-        if (showDrop) {
-          const arr = rig.dropLineAttr.array as Float32Array;
-          arr[0] = p.pos.x;
-          arr[1] = p.pos.y + 0.1;
-          arr[2] = p.pos.z;
-          arr[3] = p.pos.x;
-          arr[4] = gY + 0.18;
-          arr[5] = p.pos.z;
-          rig.dropLineAttr.needsUpdate = true;
-
-          rig.dropRing.position.set(
-            p.pos.x + gNorm.x * 0.2,
-            gY + gNorm.y * 0.2,
-            p.pos.z + gNorm.z * 0.2,
-          );
-          rig.dropRing.quaternion.copy(this.tmpAlignQuat).multiply(this.flatGroundQuat);
-          rig.dropRing.scale.setScalar(clamp(0.85 + alt * 0.03, 0.9, 2.2));
-        }
       } else {
         rig.contactShadow.visible = false;
-        rig.dropLine.visible = false;
-        rig.dropRing.visible = false;
       }
     }
     for (const [id, rig] of this.playerRigs) {
       if (!activePlayerIds.has(id)) {
-        this.scene.remove(rig.group, rig.contactShadow, rig.dropLine, rig.dropRing);
+        this.scene.remove(rig.group, rig.contactShadow);
         this.playerRigs.delete(id);
       }
     }
@@ -1134,10 +1087,6 @@ export class BlueplateRenderer {
       this.rabbitAuraMesh.visible = false;
     }
 
-    // 6.5 Live 3D Ballistic Trajectory Arc & Terrain/Splash Impact Ring (shows exact Tribes inheritance + arc!)
-    this.lastBallisticPreview = computeBallisticPreview(world, human);
-    this.ballisticVisual.update(this.lastBallisticPreview, this.elapsedSec);
-
     // 7. Emit & update instanced VFX trails, ski sparks, explosions & alpine wind streaks
     this.trailEmitAccum += dt;
     if (this.trailEmitAccum >= 1 / 60) {
@@ -1248,22 +1197,6 @@ export class BlueplateRenderer {
       return { sx, sy, offscreen, edgeAngleRad, distM };
     };
 
-    // Track closest-to-crosshair enemy/drone for 3-iteration exact ballistic lead pip + tether!
-    const activeWep = WEAPONS[human.weapons[human.activeSlot]];
-    let bestLeadScore = Number.POSITIVE_INFINITY;
-    let bestLeadTarget: {
-      x: number;
-      y: number;
-      z: number;
-      vx: number;
-      vy: number;
-      vz: number;
-      grounded: boolean;
-      dist: number;
-      sx: number;
-      sy: number;
-    } | null = null;
-
     // 1. Players (Enemies = bold red diamonds + offscreen arrows for close threats/carriers; Allies = subtle cyan)
     for (let i = 0; i < world.players.length; i++) {
       const p = world.players[i];
@@ -1296,25 +1229,6 @@ export class BlueplateRenderer {
         offscreen: proj.offscreen,
         edgeAngleRad: proj.edgeAngleRad,
       });
-
-      if (isEnemy && !proj.offscreen && proj.distM > 6 && proj.distM < 240) {
-        const centerDist = Math.hypot(proj.sx - 0.5, proj.sy - 0.5);
-        if (centerDist < 0.36 && centerDist < bestLeadScore) {
-          bestLeadScore = centerDist;
-          bestLeadTarget = {
-            x: p.pos.x,
-            y: p.pos.y + 1.2,
-            z: p.pos.z,
-            vx: p.vel.x,
-            vy: p.vel.y,
-            vz: p.vel.z,
-            grounded: p.grounded,
-            dist: proj.distM,
-            sx: proj.sx,
-            sy: proj.sy,
-          };
-        }
-      }
     }
 
     // 2. Practice Drones (Solo Drones mode)
@@ -1338,24 +1252,6 @@ export class BlueplateRenderer {
         offscreen: proj.offscreen,
         edgeAngleRad: proj.edgeAngleRad,
       });
-      if (!proj.offscreen && proj.distM > 6 && proj.distM < 240) {
-        const centerDist = Math.hypot(proj.sx - 0.5, proj.sy - 0.5);
-        if (centerDist < 0.36 && centerDist < bestLeadScore) {
-          bestLeadScore = centerDist;
-          bestLeadTarget = {
-            x: dr.pos.x,
-            y: dr.pos.y,
-            z: dr.pos.z,
-            vx: dr.vel.x,
-            vy: dr.vel.y,
-            vz: dr.vel.z,
-            grounded: false,
-            dist: proj.distM,
-            sx: proj.sx,
-            sy: proj.sy,
-          };
-        }
-      }
     }
 
     // 2.5 Base Infrastructure & Vehicle Waypoints (Enemy Gen/Turrets + nearby Mountable Vehicles!)
@@ -1539,71 +1435,6 @@ export class BlueplateRenderer {
           sy: proj.sy,
           offscreen: proj.offscreen,
           edgeAngleRad: proj.edgeAngleRad,
-        });
-      }
-    }
-
-    // 4. Exact 3-Iteration Ballistic Lead Pip (with tether anchor + LOCK snap!)
-    if (bestLeadTarget && activeWep.projectileSpeed < 260) {
-      const armor = ARMOR_CLASSES[human.armorClass];
-      const lead = solveBallisticLead({
-        shooterPos: { x: human.pos.x, y: human.pos.y + armor.eyeHeight - 0.14, z: human.pos.z },
-        shooterVel: human.vel,
-        targetPos: { x: bestLeadTarget.x, y: bestLeadTarget.y, z: bestLeadTarget.z },
-        targetVel: { x: bestLeadTarget.vx, y: bestLeadTarget.vy, z: bestLeadTarget.vz },
-        targetGrounded: bestLeadTarget.grounded,
-        projSpeed: activeWep.projectileSpeed,
-        inheritance: activeWep.inheritance,
-        gravityScale: activeWep.gravityScale,
-        map: world.map,
-      });
-      const lp = projectPoint(lead.x, lead.y, lead.z);
-      if (!lp.offscreen) {
-        const aimErr = Math.hypot(lp.sx - 0.5, lp.sy - 0.5);
-        out.push({
-          id: 'lead-pip',
-          kind: 'lead',
-          label: aimErr < 0.028 ? 'LOCK' : 'LEAD',
-          distM: Math.round(bestLeadTarget.dist),
-          hp: 1,
-          maxHp: 1,
-          hpRatio: 1,
-          carryingFlag: false,
-          sx: lp.sx,
-          sy: lp.sy,
-          offscreen: false,
-          edgeAngleRad: 0,
-          anchorSx: bestLeadTarget.sx,
-          anchorSy: bestLeadTarget.sy,
-          lockedOn: aimErr < 0.028,
-        });
-      }
-    }
-
-    // 5. True-Flight Velocity-Inheritance / Ballistic Impact Vector Pip (shows where YOUR next shot goes!)
-    const bp = this.lastBallisticPreview;
-    if (bp && human.alive && human.vehicleId == null) {
-      const refPt = bp.hit && bp.impactDist < 65 ? bp.impactPos : bp.flightRefPos;
-      const projRef = projectPoint(refPt.x, refPt.y, refPt.z);
-      const offsetScreen = Math.hypot(projRef.sx - 0.5, projRef.sy - 0.5);
-      // Display when skiing inheritance OR gravity pulls true flight path off crosshair center, OR enemy in splash!
-      if (!projRef.offscreen && (offsetScreen > 0.012 || bp.enemyInSplash)) {
-        out.push({
-          id: 'inherit-pip',
-          kind: 'inherit',
-          label: bp.enemyInSplash ? 'SPLASH' : bp.hit ? `${Math.round(bp.impactDist)}M` : '',
-          distM: Math.round(bp.impactDist),
-          hp: 1,
-          maxHp: 1,
-          hpRatio: 1,
-          carryingFlag: false,
-          sx: projRef.sx,
-          sy: projRef.sy,
-          offscreen: false,
-          edgeAngleRad: 0,
-          anchorSx: 0.5,
-          anchorSy: 0.5,
-          lockedOn: bp.enemyInSplash,
         });
       }
     }

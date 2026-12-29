@@ -266,8 +266,6 @@ export class HudController {
 
   // Cached HUD DOM nodes
   private elTacticalLayer!: HTMLElement;
-  private elLeadTether!: SVGLineElement;
-  private elInheritTether!: SVGLineElement;
   private elDmgLayer!: HTMLElement;
   private tacticalNodes = new Map<string, HTMLElement>();
   private elRadarCanvas!: HTMLCanvasElement;
@@ -1225,8 +1223,6 @@ export class HudController {
 
   private updateTacticalMarkers(markers: readonly TacticalScreenMarker[], now: number): void {
     const seen = new Set<string>();
-    let hasLeadTether = false;
-    let hasInheritTether = false;
 
     for (let i = 0; i < markers.length; i++) {
       const m = markers[i];
@@ -1242,43 +1238,6 @@ export class HudController {
 
       el.style.left = `${(m.sx * 100).toFixed(2)}%`;
       el.style.top = `${(m.sy * 100).toFixed(2)}%`;
-
-      if (m.kind === 'lead') {
-        const lockedCls = m.lockedOn ? ' locked' : '';
-        el.className = `iff-marker iff-lead${lockedCls}`;
-        el.innerHTML = `<div class="lead-ring"><div class="lead-dot"></div></div><div class="lead-tag">${m.lockedOn ? 'LOCK' : 'LEAD'}</div>`;
-        if (m.anchorSx !== undefined && m.anchorSy !== undefined) {
-          hasLeadTether = true;
-          this.elLeadTether.setAttribute('x1', (m.anchorSx * 1000).toFixed(1));
-          this.elLeadTether.setAttribute('y1', (m.anchorSy * 1000).toFixed(1));
-          this.elLeadTether.setAttribute('x2', (m.sx * 1000).toFixed(1));
-          this.elLeadTether.setAttribute('y2', (m.sy * 1000).toFixed(1));
-          this.elLeadTether.setAttribute(
-            'class',
-            m.lockedOn ? 'tether-lead locked' : 'tether-lead',
-          );
-        }
-        continue;
-      }
-
-      if (m.kind === 'inherit') {
-        const splashCls = m.lockedOn ? ' splash-lock' : '';
-        el.className = `iff-marker iff-inherit${splashCls}`;
-        el.innerHTML = `<div class="inherit-diamond"></div>${m.label ? `<div class="inherit-tag">${escapeHtml(m.label)}</div>` : ''}`;
-        if (m.anchorSx !== undefined && m.anchorSy !== undefined) {
-          hasInheritTether = true;
-          this.elInheritTether.setAttribute('x1', (m.anchorSx * 1000).toFixed(1));
-          this.elInheritTether.setAttribute('y1', (m.anchorSy * 1000).toFixed(1));
-          this.elInheritTether.setAttribute('x2', (m.sx * 1000).toFixed(1));
-          this.elInheritTether.setAttribute('y2', (m.sy * 1000).toFixed(1));
-          this.elInheritTether.setAttribute(
-            'class',
-            m.lockedOn ? 'tether-inherit splash-lock' : 'tether-inherit',
-          );
-        }
-        continue;
-      }
-
       el.className = `iff-marker iff-${m.kind}${m.offscreen ? ' offscreen' : ''}${m.carryingFlag ? ' carrier' : ''}`;
 
       if (m.kind === 'ally') {
@@ -1330,9 +1289,6 @@ export class HudController {
         }
       }
     }
-
-    this.elLeadTether.style.display = hasLeadTether ? '' : 'none';
-    this.elInheritTether.style.display = hasInheritTether ? '' : 'none';
 
     for (const [id, el] of this.tacticalNodes) {
       if (!seen.has(id)) {
@@ -1526,10 +1482,6 @@ export class HudController {
   private mountHud(): void {
     this.hudRoot.innerHTML = `
       <div class="dmg-vignette" id="bp-dmg-vignette"></div>
-      <svg class="tether-svg" id="bp-tether-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true">
-        <line id="bp-lead-tether" class="tether-lead" style="display:none" x1="500" y1="500" x2="500" y2="500"></line>
-        <line id="bp-inherit-tether" class="tether-inherit" style="display:none" x1="500" y1="500" x2="500" y2="500"></line>
-      </svg>
       <div class="tactical-layer" id="bp-tactical-layer"></div>
       <div class="dmg-layer" id="bp-dmg-layer"></div>
 
@@ -1540,8 +1492,10 @@ export class HudController {
         <div class="crosshair-ticks">
           <span class="ch-t ch-l"></span>
           <span class="ch-t ch-r"></span>
+          <span class="ch-t ch-t1"></span>
           <span class="ch-t ch-b1"></span>
           <span class="ch-t ch-b2"></span>
+          <span class="ch-t ch-b3"></span>
         </div>
         <div class="crosshair-dot"></div>
         <div class="crosshair-hitmarker">
@@ -1636,8 +1590,6 @@ export class HudController {
     `;
 
     this.elTacticalLayer = this.hudRoot.querySelector('#bp-tactical-layer') as HTMLElement;
-    this.elLeadTether = this.hudRoot.querySelector('#bp-lead-tether') as SVGLineElement;
-    this.elInheritTether = this.hudRoot.querySelector('#bp-inherit-tether') as SVGLineElement;
     this.elDmgLayer = this.hudRoot.querySelector('#bp-dmg-layer') as HTMLElement;
     this.elRadarCanvas = this.hudRoot.querySelector('#bp-radar') as HTMLCanvasElement;
     this.radarCtx = this.elRadarCanvas.getContext('2d');

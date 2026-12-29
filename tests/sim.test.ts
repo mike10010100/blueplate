@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { computeBallisticPreview, solveBallisticLead } from '../src/render/ballistics';
 import { len3, MS_TO_KMH, SIM_DT } from '../src/sim/detMath';
 import { KATABATIC_SPIRE } from '../src/sim/terrain';
 import { neutralInput } from '../src/sim/types';
@@ -215,51 +214,5 @@ describe('blueplate 120 Hz skiing, downjet, and impulse physics', () => {
     const turnDegDive = (Math.atan2(-pDive.vel.x, -pDive.vel.z) * 180) / Math.PI;
     expect(pDive.vel.y).toBeLessThan(-25); // Dives sharply downward!
     expect(turnDegDive).toBeGreaterThan(20); // Actively steers dive trajectory left!
-  });
-
-  it('predicts exact velocity-inherited terrain impacts, enemy splash locks, and 3-iteration lead intercepts', () => {
-    const world = new GameWorld({ mode: 'ctf', humanClass: 'light', humanPack: 'downjet' });
-    const h = world.getHuman();
-    // Open Katabatic bowl apron (clear of central arch)
-    h.pos = { x: -45, y: world.map.heightAt(-45, 110) + 22, z: 110 };
-    h.yaw = 0;
-    h.pitch = -0.34; // Aimed down at the open bowl floor ahead (-Z)
-    h.vel = { x: 55, y: 0, z: 0 }; // Carving 198 km/h sideways!
-
-    const preview = computeBallisticPreview(world, h);
-    expect(preview).not.toBeNull();
-    expect(preview?.hit).toBe(true);
-    // 50% velocity inheritance deflects predicted impact sharply right (+X) and > 10° off aim axis!
-    expect((preview?.impactPos.x ?? -45) - h.pos.x).toBeGreaterThan(8);
-    expect(preview?.inheritanceDeflectDeg ?? 0).toBeGreaterThan(10);
-
-    // Placing an enemy inside the predicted splash ring triggers enemyInSplash!
-    const enemy = world.players.find((pl) => pl.team !== h.team);
-    expect(enemy).toBeDefined();
-    if (enemy && preview) {
-      enemy.alive = true;
-      enemy.pos = {
-        x: preview.impactPos.x + 3.5,
-        y: world.map.heightAt(preview.impactPos.x + 3.5, preview.impactPos.z),
-        z: preview.impactPos.z,
-      };
-      const lockedPreview = computeBallisticPreview(world, h);
-      expect(lockedPreview?.enemyInSplash).toBe(true);
-    }
-
-    // 3-iteration ballistic lead solver leads ahead of a lateral target and compensates for shooter inheritance
-    const lead = solveBallisticLead({
-      shooterPos: { x: 0, y: 40, z: 0 },
-      shooterVel: { x: 0, y: 0, z: 0 },
-      targetPos: { x: 0, y: 40, z: -90 },
-      targetVel: { x: 30, y: 0, z: 0 },
-      targetGrounded: true,
-      projSpeed: 90,
-      inheritance: 0.5,
-      gravityScale: 0,
-      map: world.map,
-    });
-    expect(lead.x).toBeGreaterThan(28); // Leads ~1s * 30 m/s ahead to the right!
-    expect(lead.flightSec).toBeGreaterThan(0.95);
   });
 });
