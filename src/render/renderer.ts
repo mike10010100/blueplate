@@ -150,6 +150,7 @@ export class BlueplateRenderer {
   private playerRigs = new Map<number, PlayerVisualRig>();
   private projMeshes = new Map<number, THREE.Group>();
   private droneMeshes = new Map<number, THREE.Group>();
+  private nuggetMeshes = new Map<number, THREE.Group>();
   private baseObjMeshes = new Map<number, BaseObjectVisual>();
   private vehicleMeshes = new Map<number, VehicleVisual>();
   private flagMeshes: [THREE.Group, THREE.Group];
@@ -174,6 +175,8 @@ export class BlueplateRenderer {
   private camLandingDip = 0;
   private camLandingDipVel = 0;
   private camTrauma = 0;
+  private killCamPos = new THREE.Vector3();
+  private killCamActive = false;
   private elapsedSec = 0;
   private tmpProj = new THREE.Vector3();
   private tmpCamFwd = new THREE.Vector3();
@@ -827,6 +830,12 @@ export class BlueplateRenderer {
     this.flagMeshes[0].visible = false;
     this.flagMeshes[1].visible = false;
     this.rabbitFlagMesh.visible = false;
+    const savedNuggets: boolean[] = [];
+    const nuggetList = Array.from(this.nuggetMeshes.values());
+    for (let i = 0; i < nuggetList.length; i++) {
+      savedNuggets.push(nuggetList[i].visible);
+      nuggetList[i].visible = false;
+    }
 
     const prevOverride = this.scene.overrideMaterial;
     const prevAutoClear = this.renderer.autoClear;
@@ -861,6 +870,9 @@ export class BlueplateRenderer {
     this.flagMeshes[0].visible = savedFlags[0];
     this.flagMeshes[1].visible = savedFlags[1];
     this.rabbitFlagMesh.visible = savedRabbitFlag;
+    for (let i = 0; i < nuggetList.length; i++) {
+      nuggetList[i].visible = savedNuggets[i];
+    }
 
     BIOME_ENV_UNIFORMS.uShadowMap.value = this.shadowTarget.texture;
     BIOME_ENV_UNIFORMS.uShadowEnabled.value = 1.0;
@@ -979,6 +991,7 @@ export class BlueplateRenderer {
     const shakeRoll = shakeMag * 0.65 * Math.sin(this.elapsedSec * 61.1);
 
     if (drivenVehicle) {
+      this.killCamActive = false;
       const look = forwardFromYawPitch(drivenVehicle.yaw, drivenVehicle.pitch);
       const camDist = drivenVehicle.kind === 'grav_cycle' ? 9.5 : 13.5;
       const liftY = drivenVehicle.kind === 'shrike' ? 3.2 : 4.2;
@@ -993,9 +1006,38 @@ export class BlueplateRenderer {
         drivenVehicle.pos.z + look.z * 26,
       );
       this.viewmodel.root.visible = false;
-    } else if (this.thirdPerson || !human.alive) {
+    } else if (!human.alive) {
+      // Smooth 3-second Killer Follow-Cam orbiting behind attacker (or pulling back around corpse)
+      const killer =
+        human.lastKilledBy != null && human.lastKilledBy !== human.id
+          ? world.getPlayerById(human.lastKilledBy)
+          : undefined;
+      const focusTarget = killer?.alive ? killer : human;
+      const lookYaw = killer?.alive ? killer.yaw : this.elapsedSec * 0.45 + human.yaw;
+      const backX = Math.sin(lookYaw) * 9.5;
+      const backZ = Math.cos(lookYaw) * 9.5;
+      const desiredX = focusTarget.pos.x + backX;
+      const desiredZ = focusTarget.pos.z + backZ;
+      const desiredY = Math.max(
+        world.map.heightAt(desiredX, desiredZ) + 2.4,
+        focusTarget.pos.y + 4.4,
+      );
+      if (!this.killCamActive) {
+        this.killCamPos.set(desiredX, desiredY, desiredZ);
+        this.killCamActive = true;
+      } else {
+        const kLerp = Math.min(1, dt * 5.2);
+        this.killCamPos.x += (desiredX - this.killCamPos.x) * kLerp;
+        this.killCamPos.y += (desiredY - this.killCamPos.y) * kLerp;
+        this.killCamPos.z += (desiredZ - this.killCamPos.z) * kLerp;
+      }
+      this.camera.position.copy(this.killCamPos);
+      this.camera.lookAt(focusTarget.pos.x, focusTarget.pos.y + 1.5, focusTarget.pos.z);
+      this.viewmodel.root.visible = false;
+    } else if (this.thirdPerson) {
+      this.killCamActive = false;
       const look = forwardFromYawPitch(human.yaw, human.pitch);
-      const camDist = human.alive ? 6.6 : 11.0;
+      const camDist = 6.6;
       const cx = eyeX - look.x * camDist;
       const cz = eyeZ - look.z * camDist;
       const minGround = world.map.heightAt(cx, cz) + 1.3;
@@ -1004,6 +1046,7 @@ export class BlueplateRenderer {
       this.camera.lookAt(eyeX + look.x * 18, eyeY + look.y * 18, eyeZ + look.z * 18);
       this.viewmodel.root.visible = false;
     } else {
+      this.killCamActive = false;
       const basis = horizontalBasis(human.yaw);
       const latSpeed = human.vel.x * basis.rightX + human.vel.z * basis.rightZ;
       const targetRoll =
@@ -1172,6 +1215,42 @@ export class BlueplateRenderer {
       if (!activeDroneIds.has(id)) {
         this.scene.remove(mesh);
         this.droneMeshes.delete(id);
+      }
+    }
+
+    // 5.2 Sync Collectible Ammo/Health Nuggets (spinning emerald-gold octahedron + halo ring!)
+    const activeNuggetIds = new Set<number>();
+    for (let i = 0; i < world.nuggets.length; i++) {
+      const n = world.nuggets[i];
+      activeNuggetIds.add(n.id);
+      let g = this.nuggetMeshes.get(n.id);
+      if (!g) {
+        g = new THREE.Group();
+        const core = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.62, 0),
+          new THREE.MeshBasicMaterial({ color: 0x4dff9b }),
+        );
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(0.95, 0.08, 6, 16),
+          new THREE.MeshBasicMaterial({
+            color: 0xffd147,
+            transparent: true,
+            opacity: 0.85,
+          }),
+        );
+        ring.rotation.x = Math.PI / 2;
+        g.add(core, ring);
+        this.scene.add(g);
+        this.nuggetMeshes.set(n.id, g);
+      }
+      g.position.set(n.pos.x, n.pos.y + Math.sin(world.timeSec * 5 + n.id) * 0.22, n.pos.z);
+      g.rotation.y = world.timeSec * 2.6 + n.id;
+    }
+    for (const [id, g] of this.nuggetMeshes) {
+      if (!activeNuggetIds.has(id)) {
+        this.scene.remove(g);
+        this.disposeObjectTree(g);
+        this.nuggetMeshes.delete(id);
       }
     }
 

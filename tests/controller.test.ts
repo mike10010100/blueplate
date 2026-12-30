@@ -67,6 +67,9 @@ describe('BLUEPLATE controller bindings & independent twin-stick camera', () => 
     expect(def.gamepad.zoom).toEqual([{ kind: 'button', index: 11 }]); // R3 2x/4x Optical Zoom
     expect(def.gamepad.pack).toEqual([{ kind: 'button', index: 2 }]); // Square/X Pack
     expect(def.keyboard.zoom).toEqual(['AltLeft']);
+    expect(def.keyboard.scoreboard).toEqual(['Tab']);
+    expect(def.keyboard.menu).toContain('KeyM');
+    expect(def.keyboard.menu).toContain('KeyB');
     expect(def.keyboard.jet).toEqual(['Space']);
     expect(def.keyboard.downjet).toEqual(['ShiftLeft', 'ShiftRight']);
     expect(def.keyboard.ski).toEqual(['ControlLeft', 'ControlRight']);

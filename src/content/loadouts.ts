@@ -96,6 +96,8 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     colorHex: 0xffc857,
     discShape: false,
     midairAccolade: null,
+    magSize: 40,
+    reloadSec: 1.25,
   },
   bolt_launcher: {
     id: 'bolt_launcher',
@@ -118,6 +120,8 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     colorHex: 0xff8a3d,
     discShape: false,
     midairAccolade: 'AIR MAIL',
+    magSize: 4,
+    reloadSec: 1.35,
   },
   fusion_mortar: {
     id: 'fusion_mortar',
@@ -162,6 +166,8 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     colorHex: 0xd97aff,
     discShape: false,
     midairAccolade: null,
+    magSize: 5,
+    reloadSec: 1.55,
   },
 };
 

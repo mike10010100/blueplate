@@ -1,11 +1,22 @@
 import { ARMOR_CLASSES, GRENADES, WEAPONS } from '../content/loadouts';
 import { applyDamageToBaseObject } from './baseObjects';
-import { clamp, dist3, dot3, forwardFromYawPitch, GRAVITY, normalize3, type Vec3 } from './detMath';
-import { segmentHitsWorld } from './terrain';
+import {
+  clamp,
+  dist3,
+  dot3,
+  forwardFromYawPitch,
+  GRAVITY,
+  len3,
+  MS_TO_KMH,
+  normalize3,
+  type Vec3,
+} from './detMath';
+import { resolveStructureCollisions, segmentHitsWorld } from './terrain';
 import type {
   BaseObjectState,
   FlagState,
   MapDefinition,
+  PickupNugget,
   PlayerState,
   ProjectileState,
   SimEvent,
@@ -23,11 +34,13 @@ export interface CombatContext {
   drones: TargetDrone[];
   baseObjects?: BaseObjectState[];
   vehicles?: VehicleState[];
+  nuggets?: PickupNugget[];
   events: SimEvent[];
   timeSec: number;
   freeForAll?: boolean;
   inheritanceOverride?: number;
   nextProjectileId: () => number;
+  nextNuggetId?: () => number;
   onPlayerKilled: (
     victim: PlayerState,
     killer: PlayerState | null,
@@ -37,10 +50,24 @@ export interface CombatContext {
 }
 
 export function spawnWeaponProjectile(p: PlayerState, ctx: CombatContext): ProjectileState | null {
-  if (!p.alive || p.fireCooldown > 0) return null;
+  if (!p.alive || p.fireCooldown > 0 || p.reloadTimer > 0) return null;
   const weaponId = p.weapons[p.activeSlot];
   const spec = WEAPONS[weaponId];
   if (spec.energyCost > 0 && p.energy < spec.energyCost) return null;
+
+  if (spec.magSize !== undefined) {
+    if (p.ammoInMag[p.activeSlot] > spec.magSize) {
+      p.ammoInMag[p.activeSlot] = spec.magSize;
+    }
+    if (p.ammoInMag[p.activeSlot] <= 0) {
+      p.reloadTimer = spec.reloadSec ?? 1.25;
+      return null;
+    }
+    p.ammoInMag[p.activeSlot]--;
+    if (p.ammoInMag[p.activeSlot] <= 0) {
+      p.reloadTimer = spec.reloadSec ?? 1.25;
+    }
+  }
 
   const armor = ARMOR_CLASSES[p.armorClass];
   if (spec.energyCost > 0) {
@@ -278,6 +305,14 @@ export function dropPlayerFlag(p: PlayerState, ctx: CombatContext, throwBoost = 
   flag.returnTimer = 30.0;
   flag.pickupLockTimer = 0.65;
   flag.pickupLockPlayerId = p.id;
+  if (throwBoost >= 18) {
+    flag.lastThrownById = p.id;
+    flag.lastThrownTeam = p.team;
+    flag.lastThrownAtSec = ctx.timeSec;
+  } else {
+    flag.lastThrownById = null;
+    flag.lastThrownTeam = null;
+  }
 
   const dir = forwardFromYawPitch(p.yaw, p.pitch);
   const armor = ARMOR_CLASSES[p.armorClass];
@@ -490,6 +525,24 @@ function detonateProjectile(
           ctx,
         );
       }
+    }
+
+    // Classic Tribes Flag Punting: radial explosion impulse launches dropped flags!
+    for (let fIdx = 0; fIdx < 2; fIdx++) {
+      const fl = ctx.flags[fIdx as TeamId];
+      if (fl.atHome || fl.carrierId !== null) continue;
+      const d = dist3(impactPos, fl.pos);
+      if (d > proj.splashRadius + 2.5) continue;
+      const falloff = clamp(1 - d / (proj.splashRadius + 2.5), 0.25, 1.0);
+      const pushDir = normalize3(
+        fl.pos.x - impactPos.x,
+        Math.max(0.45, fl.pos.y - impactPos.y + 0.65),
+        fl.pos.z - impactPos.z,
+      );
+      const mag = proj.impulse * falloff * 1.15;
+      fl.vel.x += pushDir.x * mag;
+      fl.vel.y += pushDir.y * mag;
+      fl.vel.z += pushDir.z * mag;
     }
   }
 }
@@ -719,6 +772,11 @@ export function stepFlags(
         flag.vel.z *= 0.85;
         flag.vel.y = Math.abs(flag.vel.y) > 3 ? -flag.vel.y * 0.35 : 0;
       }
+      const boxRes = resolveStructureCollisions(flag.pos, flag.vel, 0.5, 1.2, map.structures, true);
+      if (boxRes.hitFloor) {
+        flag.vel.x *= 0.88;
+        flag.vel.z *= 0.88;
+      }
 
       flag.returnTimer -= dt;
       if (flag.returnTimer <= 0) {
@@ -747,6 +805,7 @@ export function stepFlags(
           flag.atHome = true;
           flag.pos = { ...flag.homePos };
           flag.vel = { x: 0, y: 0, z: 0 };
+          p.flagReturns++;
           p.score += 150;
           events.push({
             type: 'flag_return',
@@ -758,8 +817,18 @@ export function stepFlags(
           break;
         }
       } else if (p.carryingFlagTeam === null) {
+        const wasThrownByAlly =
+          flag.lastThrownById != null &&
+          flag.lastThrownById !== p.id &&
+          flag.lastThrownTeam === p.team &&
+          timeSec - (flag.lastThrownAtSec ?? -99) <= 5.0;
+        const grabKmh = len3(p.vel.x, p.vel.y, p.vel.z) * MS_TO_KMH;
+        if (grabKmh > p.fastestGrabKmh) p.fastestGrabKmh = grabKmh;
+
         flag.carrierId = p.id;
         flag.atHome = false;
+        flag.lastThrownById = null;
+        flag.lastThrownTeam = null;
         p.carryingFlagTeam = flag.team;
         p.score += 200;
         events.push({
@@ -769,6 +838,37 @@ export function stepFlags(
           team: flag.team,
           pos: { ...flag.pos },
         });
+        if (wasThrownByAlly) {
+          p.score += 200;
+          events.push({
+            type: 'accolade',
+            timeSec,
+            actorId: p.id,
+            label: 'FLAG PASS',
+            value: Math.round(grabKmh),
+            pos: { ...flag.pos },
+          });
+        } else if (!flags[p.team].atHome) {
+          p.score += 250;
+          events.push({
+            type: 'accolade',
+            timeSec,
+            actorId: p.id,
+            label: 'E-GRAB',
+            value: Math.round(grabKmh),
+            pos: { ...flag.pos },
+          });
+        } else if (grabKmh >= 180) {
+          p.score += 200;
+          events.push({
+            type: 'accolade',
+            timeSec,
+            actorId: p.id,
+            label: 'HIGH-SPEED GRAB',
+            value: Math.round(grabKmh),
+            pos: { ...flag.pos },
+          });
+        }
         break;
       }
     }
@@ -819,6 +919,18 @@ export function stepRabbitFlag(
       rabbitFlag.vel.x *= 0.85;
       rabbitFlag.vel.z *= 0.85;
       rabbitFlag.vel.y = Math.abs(rabbitFlag.vel.y) > 3 ? -rabbitFlag.vel.y * 0.4 : 0;
+    }
+    const rBoxRes = resolveStructureCollisions(
+      rabbitFlag.pos,
+      rabbitFlag.vel,
+      0.5,
+      1.2,
+      map.structures,
+      true,
+    );
+    if (rBoxRes.hitFloor) {
+      rabbitFlag.vel.x *= 0.88;
+      rabbitFlag.vel.z *= 0.88;
     }
     rabbitFlag.returnTimer -= dt;
     if (rabbitFlag.returnTimer <= 0) {
@@ -878,5 +990,62 @@ export function stepDrones(dt: number, timeSec: number, drones: TargetDrone[]): 
     dr.vel.x = (dr.pos.x - prevX) / dt;
     dr.vel.y = (dr.pos.y - prevY) / dt;
     dr.vel.z = (dr.pos.z - prevZ) / dt;
+  }
+}
+
+export function stepNuggets(
+  dt: number,
+  nuggets: PickupNugget[],
+  players: PlayerState[],
+  map: MapDefinition,
+  timeSec: number,
+  events: SimEvent[],
+): void {
+  for (let i = nuggets.length - 1; i >= 0; i--) {
+    const n = nuggets[i];
+    n.age += dt;
+    if (n.age >= n.maxAge) {
+      nuggets.splice(i, 1);
+      continue;
+    }
+
+    n.vel.y -= GRAVITY * dt;
+    n.pos.x += n.vel.x * dt;
+    n.pos.y += n.vel.y * dt;
+    n.pos.z += n.vel.z * dt;
+    const th = map.heightAt(n.pos.x, n.pos.z) + 0.55;
+    if (n.pos.y <= th) {
+      n.pos.y = th;
+      n.vel.x *= 0.78;
+      n.vel.z *= 0.78;
+      n.vel.y = Math.abs(n.vel.y) > 2.5 ? -n.vel.y * 0.35 : 0;
+    }
+    resolveStructureCollisions(n.pos, n.vel, 0.4, 0.8, map.structures, true);
+
+    let picked = false;
+    for (let j = 0; j < players.length; j++) {
+      const p = players[j];
+      if (!p.alive || p.vehicleId != null) continue;
+      if (dist3(p.pos, n.pos) <= 3.4) {
+        p.hp = Math.min(p.maxHp, p.hp + Math.round(p.maxHp * 0.35));
+        const gMax = GRENADES[p.grenadeType].maxAmmo;
+        if (p.grenadeAmmo < gMax) p.grenadeAmmo++;
+        const spec = WEAPONS[p.weapons[p.activeSlot]];
+        if (spec.magSize !== undefined) {
+          p.ammoInMag[p.activeSlot] = spec.magSize;
+        }
+        p.reloadTimer = 0;
+        events.push({
+          type: 'pickup',
+          timeSec,
+          actorId: p.id,
+          pos: { ...n.pos },
+          label: 'AMMO & HEALTH NUGGET',
+        });
+        picked = true;
+        break;
+      }
+    }
+    if (picked) nuggets.splice(i, 1);
   }
 }

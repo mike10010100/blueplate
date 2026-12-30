@@ -33,13 +33,19 @@ export function buildBaseObjectsForMap(map: MapDefinition): BaseObjectState[] {
       return { x, y, z };
     };
 
-    // 1. Base Power Generator (2200 HP) — knocking it out cuts team base power!
+    // 1. Base Power Generator (2200 HP) — placed inside the enterable hangar bay or lower cruiser deck!
+    const genPos: Vec3 =
+      map.id === 'crossfire-platforms'
+        ? { x: 0, y: f.y - 13.6, z: f.z }
+        : map.id === 'custom'
+          ? snapPos(-20 * sgn, f.z + 20 * sgn)
+          : { x: 0, y: map.heightAt(0, f.z + 34 * sgn), z: f.z + 34 * sgn };
     out.push({
       id: nextId++,
       team,
       kind: 'generator',
       label: team === 0 ? 'DS GENERATOR' : 'BE GENERATOR',
-      pos: snapPos(-20 * sgn, f.z + 20 * sgn),
+      pos: genPos,
       radius: 3.4,
       hp: 2200,
       maxHp: 2200,
@@ -159,7 +165,21 @@ export function applyDamageToBaseObject(
   if (wasAlive && obj.hp <= 0) {
     obj.autoRecoverTimer = obj.kind === 'generator' ? 55.0 : 45.0;
     const attacker = ctx.players.find((p) => p.id === attackerId);
-    if (attacker) attacker.score += obj.kind === 'generator' ? 300 : 150;
+    if (attacker) {
+      attacker.score += obj.kind === 'generator' ? 300 : 150;
+      if (obj.kind === 'generator' && attacker.team !== obj.team) {
+        attacker.score += 250;
+        ctx.events.push({
+          type: 'accolade',
+          timeSec: ctx.timeSec,
+          actorId: attacker.id,
+          team: obj.team,
+          label: 'GENERHATER',
+          value: 250,
+          pos: { ...obj.pos },
+        });
+      }
+    }
 
     ctx.events.push({
       type: 'explosion',
@@ -245,11 +265,17 @@ export function stepBaseObjects(
         const spec = ARMOR_CLASSES[p.armorClass];
         const maxEn = getEffectiveMaxEnergy(spec, p.pack);
         const maxGren = GRENADES[p.grenadeType].maxAmmo;
-        const needsRefill = p.hp < p.maxHp - 5 || p.energy < maxEn - 5 || p.grenadeAmmo < maxGren;
+        const needsRefill =
+          p.hp < p.maxHp - 5 ||
+          p.energy < maxEn - 5 ||
+          p.grenadeAmmo < maxGren ||
+          p.reloadTimer > 0;
         if (needsRefill && ctx.timeSec - lastRes >= 2.0) {
           p.hp = p.maxHp;
           p.energy = maxEn;
           p.grenadeAmmo = maxGren;
+          p.reloadTimer = 0;
+          p.ammoInMag = [999, 999];
           p.lastResupplySec = ctx.timeSec;
           ctx.events.push({
             type: 'resupply',

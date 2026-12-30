@@ -67,19 +67,30 @@ export function katabaticNormal(x: number, z: number): Vec3 {
   return normalize3(-(hR - hL) / (2 * eps), 1, -(hU - hD) / (2 * eps));
 }
 
-function buildKatabaticStructures(): StaticBox[] {
-  const s: StaticBox[] = [];
+/**
+ * Modular Enterable Two-Story Tribes Base:
+ * - Flag Stand Plinth + Twin Bastion Towers
+ * - Wide-open Generator Hangar (34m front bay + twin 5m rear ski-through tunnels)
+ * - Second-story Sniper Deck roof with exterior skiable launch ramp
+ */
+export function buildEnterableBase(
+  structures: StaticBox[],
+  heightAt: (x: number, z: number) => number,
+  bzAbs: number,
+  colorDark: number,
+  colorMid: number,
+): void {
   const teams: Array<{ team: 0 | 1; zSign: number; accent: number }> = [
-    { team: 0, zSign: 1, accent: 0x00e5ff }, // Diamond Sword (+Z)
-    { team: 1, zSign: -1, accent: 0xff3b5c }, // Blood Eagle (-Z)
+    { team: 0, zSign: 1, accent: 0x00e5ff },
+    { team: 1, zSign: -1, accent: 0xff3b5c },
   ];
 
   for (const { team, zSign, accent } of teams) {
-    const bz = 338 * zSign;
-    const baseGround = katabaticHeight(0, bz);
+    const bz = bzAbs * zSign;
+    const baseGround = heightAt(0, bz);
 
     // Flag Stand Plinth
-    s.push({
+    structures.push({
       id: `stand-${team}`,
       minX: -9.5,
       maxX: 9.5,
@@ -87,7 +98,7 @@ function buildKatabaticStructures(): StaticBox[] {
       maxY: baseGround + 1.5,
       minZ: bz - 9.5,
       maxZ: bz + 9.5,
-      colorHex: 0x1d2d40,
+      colorHex: colorDark,
       accentHex: accent,
       team,
       kind: 'stand',
@@ -97,8 +108,8 @@ function buildKatabaticStructures(): StaticBox[] {
     for (const xSign of [-1, 1]) {
       const tx = 28 * xSign;
       const tz = bz + 12 * zSign;
-      const ty = katabaticHeight(tx, tz);
-      s.push({
+      const ty = heightAt(tx, tz);
+      structures.push({
         id: `tower-${team}-${xSign > 0 ? 'e' : 'w'}`,
         minX: tx - 7.5,
         maxX: tx + 7.5,
@@ -106,30 +117,100 @@ function buildKatabaticStructures(): StaticBox[] {
         maxY: ty + 24,
         minZ: tz - 7.5,
         maxZ: tz + 7.5,
-        colorHex: 0x26384d,
+        colorHex: colorMid,
         accentHex: accent,
         team,
         kind: 'tower',
       });
     }
 
-    // Rear Base Command Bunker
-    const az = bz + 34 * zSign;
-    const ay = katabaticHeight(0, az);
-    s.push({
-      id: `base-wall-${team}`,
+    // Enterable Two-Story Generator Hangar centered at (0, hz)
+    const hz = bz + 34 * zSign;
+    const hy = heightAt(0, hz);
+    const roofBot = hy + 10.5;
+    const roofTop = hy + 12.2;
+    const backCenterZ = hz + 10 * zSign;
+
+    // Left & right side walls (leaving wide 34m interior bay!)
+    structures.push({
+      id: `hangar-wall-l-${team}`,
       minX: -24,
-      maxX: 24,
-      minY: ay - 8,
-      maxY: ay + 15,
-      minZ: az - 7.5,
-      maxZ: az + 7.5,
-      colorHex: 0x1b2a3c,
+      maxX: -17,
+      minY: hy - 6,
+      maxY: roofBot + 0.5,
+      minZ: hz - 12,
+      maxZ: hz + 12,
+      colorHex: colorDark,
       accentHex: accent,
       team,
       kind: 'base',
     });
+    structures.push({
+      id: `hangar-wall-r-${team}`,
+      minX: 17,
+      maxX: 24,
+      minY: hy - 6,
+      maxY: roofBot + 0.5,
+      minZ: hz - 12,
+      maxZ: hz + 12,
+      colorHex: colorDark,
+      accentHex: accent,
+      team,
+      kind: 'base',
+    });
+    // Rear core wall leaving twin 5m ski-through escape tunnels at X = [-17..-12] and [12..17]
+    structures.push({
+      id: `hangar-back-${team}`,
+      minX: -12,
+      maxX: 12,
+      minY: hy - 6,
+      maxY: roofBot + 0.5,
+      minZ: backCenterZ - 2,
+      maxZ: backCenterZ + 2,
+      colorHex: colorDark,
+      accentHex: accent,
+      team,
+      kind: 'base',
+    });
+    // Second-story Sniper Deck roof slab
+    structures.push({
+      id: `hangar-roof-${team}`,
+      minX: -24,
+      maxX: 24,
+      minY: roofBot,
+      maxY: roofTop,
+      minZ: hz - 12,
+      maxZ: hz + 12,
+      colorHex: colorMid,
+      accentHex: accent,
+      team,
+      kind: 'base',
+    });
+    // Exterior Roof Launch Ski-Ramp rising from front apron straight onto Sniper Deck!
+    const rampMinZ = zSign > 0 ? hz - 30 : hz + 12;
+    const rampMaxZ = zSign > 0 ? hz - 12 : hz + 30;
+    const lowZ = zSign > 0 ? rampMinZ : rampMaxZ;
+    const apronY = Math.min(heightAt(-19, lowZ) - 0.5, hy + 0.5);
+    structures.push({
+      id: `hangar-ramp-${team}`,
+      minX: -24,
+      maxX: -14,
+      minY: apronY,
+      maxY: roofTop,
+      minZ: rampMinZ,
+      maxZ: rampMaxZ,
+      colorHex: colorMid,
+      accentHex: accent,
+      team,
+      kind: 'ramp',
+      rampDir: zSign > 0 ? '+z' : '-z',
+    });
   }
+}
+
+function buildKatabaticStructures(): StaticBox[] {
+  const s: StaticBox[] = [];
+  buildEnterableBase(s, katabaticHeight, 338, 0x1b2a3c, 0x26384d);
 
   // Monumental Central Katabatic Spire Pylons flanking the center chute
   for (const xSign of [-1, 1]) {
@@ -164,6 +245,28 @@ function buildKatabaticStructures(): StaticBox[] {
     kind: 'arch',
   });
 
+  // Twin midfield aqueduct ski-lip kickers flanking the Spire Arch
+  for (const xSign of [-1, 1]) {
+    for (const zSign of [-1, 1]) {
+      const rx = 30 * xSign;
+      const rz = 22 * zSign;
+      const ry = katabaticHeight(rx, rz);
+      s.push({
+        id: `mid-ramp-${xSign > 0 ? 'e' : 'w'}-${zSign > 0 ? 's' : 'n'}`,
+        minX: rx - 6,
+        maxX: rx + 6,
+        minY: ry - 1.0,
+        maxY: ry + 7.5,
+        minZ: rz - 9,
+        maxZ: rz + 9,
+        colorHex: 0x263f57,
+        accentHex: 0x38e8ff,
+        kind: 'ramp',
+        rampDir: zSign > 0 ? '-z' : '+z',
+      });
+    }
+  }
+
   return s;
 }
 
@@ -175,7 +278,7 @@ function buildSpawns(zSign: number): Vec3[] {
     [26, 306 * zSign],
     [-46, 322 * zSign],
     [46, 322 * zSign],
-    [0, 366 * zSign],
+    [0, 396 * zSign],
   ];
   return pts.map(([x, z]) => ({ x, y: katabaticHeight(x, z) + 2.0, z }));
 }
@@ -278,6 +381,33 @@ export const KATABATIC_SPIRE: MapDefinition = (() => {
   };
 })();
 
+export function computeRampSurface(
+  b: StaticBox,
+  x: number,
+  z: number,
+): { y: number; normal: Vec3 } {
+  const dir = b.rampDir ?? '+z';
+  const sx = Math.max(0.01, b.maxX - b.minX);
+  const sy = Math.max(0.01, b.maxY - b.minY);
+  const sz = Math.max(0.01, b.maxZ - b.minZ);
+  let t = 0;
+  let normal: Vec3 = { x: 0, y: 1, z: 0 };
+  if (dir === '+z') {
+    t = clamp((z - b.minZ) / sz, 0, 1);
+    normal = normalize3(0, sz, -sy);
+  } else if (dir === '-z') {
+    t = clamp((b.maxZ - z) / sz, 0, 1);
+    normal = normalize3(0, sz, sy);
+  } else if (dir === '+x') {
+    t = clamp((x - b.minX) / sx, 0, 1);
+    normal = normalize3(-sy, sx, 0);
+  } else {
+    t = clamp((b.maxX - x) / sx, 0, 1);
+    normal = normalize3(sy, sx, 0);
+  }
+  return { y: b.minY + t * sy, normal };
+}
+
 export function resolveStructureCollisions(
   pos: Vec3,
   vel: Vec3,
@@ -294,6 +424,32 @@ export function resolveStructureCollisions(
     if (pos.y + height <= b.minY || pos.y >= b.maxY + 0.05) continue;
     if (pos.x + radius <= b.minX || pos.x - radius >= b.maxX) continue;
     if (pos.z + radius <= b.minZ || pos.z - radius >= b.maxZ) continue;
+
+    if (b.kind === 'ramp') {
+      const surf = computeRampSurface(b, pos.x, pos.z);
+      if (pos.y <= surf.y + 0.35 && pos.y >= surf.y - 4.5) {
+        pos.y = surf.y;
+        const vn = vel.x * surf.normal.x + vel.y * surf.normal.y + vel.z * surf.normal.z;
+        if (vn < 0) {
+          const spdBefore = Math.hypot(vel.x, vel.y, vel.z);
+          vel.x -= vn * surf.normal.x;
+          vel.y -= vn * surf.normal.y;
+          vel.z -= vn * surf.normal.z;
+          if (skiing) {
+            const spdAfter = Math.hypot(vel.x, vel.y, vel.z);
+            if (spdAfter > 0.5 && spdBefore > spdAfter) {
+              const sc = spdBefore / spdAfter;
+              vel.x *= sc;
+              vel.y *= sc;
+              vel.z *= sc;
+            }
+          }
+        }
+        hitFloor = true;
+        floorNormal = surf.normal;
+      }
+      continue;
+    }
 
     const penTop = b.maxY - pos.y;
     const penBot = pos.y + height - b.minY;
@@ -354,6 +510,13 @@ export function segmentHitsWorld(
     for (let j = 0; j < map.structures.length; j++) {
       const s = map.structures[j];
       if (x >= s.minX && x <= s.maxX && y >= s.minY && y <= s.maxY && z >= s.minZ && z <= s.maxZ) {
+        if (s.kind === 'ramp') {
+          const surf = computeRampSurface(s, x, z);
+          if (y <= surf.y) {
+            return { hit: true, pos: { x, y: surf.y + 0.04, z }, normal: surf.normal };
+          }
+          continue;
+        }
         const dMinX = Math.abs(x - s.minX);
         const dMaxX = Math.abs(s.maxX - x);
         const dMinY = Math.abs(y - s.minY);

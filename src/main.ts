@@ -3,7 +3,7 @@ import './styles/main.css';
 import { parseAtUri } from '@mike10010100/skymatch';
 import { SoundEngine } from './audio/soundEngine';
 import { ARMOR_CLASSES } from './content/loadouts';
-import { getMapById, setActiveCustomMap } from './content/maps';
+import { ALL_MAPS, getMapById, setActiveCustomMap } from './content/maps';
 import { GamepadUiNavigator } from './input/gamepadNav';
 import { HapticsEngine } from './input/haptics';
 import { InputManager } from './input/inputManager';
@@ -246,6 +246,8 @@ function startFreshMatch(opts?: {
   input.setLookAngles(h.yaw, h.pitch);
   prevHumanGrounded = h.grounded;
   prevHumanVy = h.vel.y;
+  prevHumanRegenActive = false;
+  hud?.resetPodium();
 
   finishedRun = null;
   finishedIsNewPb = false;
@@ -562,6 +564,20 @@ const hud = new HudController(hudRoot, overlayRoot, currentSelection, {
     await net.leave();
     startFreshMatch();
   },
+  onRematch: () => {
+    hud.resetPodium();
+    startFreshMatch();
+    input.requestPointerLock();
+  },
+  onNextMap: () => {
+    hud.resetPodium();
+    const curIdx = ALL_MAPS.findIndex((m) => m.id === currentSelection.mapId);
+    const nextMap = ALL_MAPS[(curIdx + 1) % ALL_MAPS.length];
+    currentSelection.mapId = nextMap.id;
+    hud.syncSelection(currentSelection);
+    startFreshMatch();
+    input.requestPointerLock();
+  },
   onRetryTimeTrial: () => {
     startFreshMatch({
       seed: timeTrial?.seed,
@@ -826,6 +842,7 @@ declare global {
       stageCombatTargetInFront?: () => void;
       mountVehicleByKind: (kind: VehicleKind) => boolean;
       teleportToBasePad: () => void;
+      triggerMatchEndForTest?: () => void;
       p2p: {
         createManualOffer: () => Promise<string>;
         acceptManualAnswer: (code: string) => Promise<void>;
@@ -940,6 +957,15 @@ window.__BLUEPLATE__ = {
     enemy.hp = enemy.maxHp;
     h.fireCooldown = 0;
   },
+  triggerMatchEndForTest: () => {
+    world.teamScores[0] = world.scoreLimit;
+    world.matchWinner = 0;
+    const h = world.getHuman();
+    h.flagCaps = Math.max(h.flagCaps, 3);
+    h.bluePlates = Math.max(h.bluePlates, 2);
+    h.score = Math.max(h.score, 2450);
+    h.topSpeedKmh = Math.max(h.topSpeedKmh, 312);
+  },
   p2p: {
     createManualOffer: () => net.createManualOffer(currentSelection.mode, currentSelection.mapId),
     acceptManualAnswer: (code: string) => net.acceptManualAnswer(code),
@@ -968,6 +994,7 @@ let lastTimeMs = performance.now();
 let accumulator = 0;
 let prevHumanGrounded = true;
 let prevHumanVy = 0;
+let prevHumanRegenActive = false;
 
 function frame(nowMs: number): void {
   const frameDt = Math.min(0.05, Math.max(0, (nowMs - lastTimeMs) / 1000));
@@ -1066,7 +1093,22 @@ function frame(nowMs: number): void {
   }
 
   const h = world.getHuman();
-  if (hud.isMenuOpen() || !h.alive || renderer.thirdPerson || h.vehicleId != null) {
+  const isRegenNow = h.alive && h.hp < h.maxHp - 0.5 && h.hpRegenTimer <= 0;
+  if (isRegenNow && !prevHumanRegenActive) {
+    sound.playRegenStart();
+  }
+  prevHumanRegenActive = isRegenNow;
+
+  if (hud.isPodiumOpen() && document.pointerLockElement) {
+    document.exitPointerLock();
+  }
+  if (
+    hud.isMenuOpen() ||
+    hud.isPodiumOpen() ||
+    !h.alive ||
+    renderer.thirdPerson ||
+    h.vehicleId != null
+  ) {
     input.resetZoom();
   }
   const activeZoom = input.getZoomLevel();
@@ -1155,6 +1197,7 @@ function frame(nowMs: number): void {
     ghostSample ? { x: ghostSample.x, z: ghostSample.z } : null,
     nowMs,
     activeZoom,
+    input.isScoreboardHeld(),
   );
 
   requestAnimationFrame(frame);
@@ -1191,6 +1234,19 @@ function dispatchSoundEvents(
       sound.playFlagEvent('return');
     } else if (ev.type === 'resupply' && ev.actorId === h.id) {
       sound.playBluePlateChime();
+    } else if (ev.type === 'pickup' && ev.actorId === h.id) {
+      sound.playPickup();
+    } else if (ev.type === 'vgs' && ev.label && ev.vgsCode && ev.senderHandle) {
+      hud.pushVgsEntry({
+        id: nextVgsId++,
+        timeSec: world.timeSec,
+        senderHandle: ev.senderHandle,
+        team: ev.team ?? 0,
+        code: ev.vgsCode,
+        text: ev.label,
+        scope: 'global',
+      });
+      sound.playRadioChirp();
     } else if (ev.type === 'base_destroyed' || ev.type === 'vehicle_destroyed') {
       sound.playExplosion(0.95, 16);
     } else if (ev.type === 'base_repaired') {
