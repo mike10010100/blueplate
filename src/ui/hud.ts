@@ -274,6 +274,8 @@ export class HudController {
   private elHitDmg!: HTMLElement;
   private elDmgArc!: HTMLElement;
   private elDmgVignette!: HTMLElement;
+  private elZoomOverlay!: HTMLElement;
+  private elZoomBadge!: HTMLElement;
   private elTargetCard!: HTMLElement;
   private elTargetName!: HTMLElement;
   private elTargetDist!: HTMLElement;
@@ -673,6 +675,7 @@ export class HudController {
     tt?: TimeTrialHudSnapshot,
     ghostRadarPos?: { x: number; z: number } | null,
     frameNowMs?: number,
+    zoomLevel: 1 | 2 | 4 = 1,
   ): void {
     const p = world.getHuman();
     const speedKmh = Math.round(len3(p.vel.x, p.vel.y, p.vel.z) * MS_TO_KMH);
@@ -723,6 +726,14 @@ export class HudController {
           <span class="hud-pill dim"><kbd>TAB</kbd> MENU</span>
         `;
       }
+    }
+
+    // Authentic Tribes: Ascend 2x / 4x Optical Visor Zoom overlay
+    if (zoomLevel > 1 && !this.dialog.open) {
+      this.elZoomOverlay.className = zoomLevel === 4 ? 'zoom-overlay z4' : 'zoom-overlay z2';
+      this.elZoomBadge.textContent = `${zoomLevel}.0× OPTICS`;
+    } else {
+      this.elZoomOverlay.className = 'zoom-overlay';
     }
 
     // Weapon-adaptive Tribes reticle + 4-tick X-hitmarker flash + burst damage number!
@@ -1482,6 +1493,15 @@ export class HudController {
   private mountHud(): void {
     this.hudRoot.innerHTML = `
       <div class="dmg-vignette" id="bp-dmg-vignette"></div>
+      <div class="zoom-overlay" id="bp-zoom-overlay" aria-hidden="true">
+        <div class="zoom-bracket tl"></div>
+        <div class="zoom-bracket tr"></div>
+        <div class="zoom-bracket bl"></div>
+        <div class="zoom-bracket br"></div>
+        <div class="zoom-range-line l"></div>
+        <div class="zoom-range-line r"></div>
+        <div class="zoom-badge" id="bp-zoom-badge">2.0× OPTICS</div>
+      </div>
       <div class="tactical-layer" id="bp-tactical-layer"></div>
       <div class="dmg-layer" id="bp-dmg-layer"></div>
 
@@ -1597,6 +1617,8 @@ export class HudController {
     this.elHitDmg = this.hudRoot.querySelector('#bp-hit-dmg') as HTMLElement;
     this.elDmgArc = this.hudRoot.querySelector('#bp-dmg-arc') as HTMLElement;
     this.elDmgVignette = this.hudRoot.querySelector('#bp-dmg-vignette') as HTMLElement;
+    this.elZoomOverlay = this.hudRoot.querySelector('#bp-zoom-overlay') as HTMLElement;
+    this.elZoomBadge = this.hudRoot.querySelector('#bp-zoom-badge') as HTMLElement;
     this.elTargetCard = this.hudRoot.querySelector('#bp-target-card') as HTMLElement;
     this.elTargetName = this.hudRoot.querySelector('#bp-target-name') as HTMLElement;
     this.elTargetDist = this.hudRoot.querySelector('#bp-target-dist') as HTMLElement;
@@ -1950,6 +1972,7 @@ export class HudController {
         grenade: 'NITRON',
         pack: 'PACK',
         swapWeapon: 'SWAP WEP',
+        zoom: 'ZOOM 2×/4×',
         throwFlag: 'PASS FLAG',
         camera: '3RD CAM',
         menu: 'MENU',

@@ -242,7 +242,10 @@ function startFreshMatch(opts?: {
   world = createWorldFromSelection(currentSelection, currentMap, handle, seed);
   const h = world.getHuman();
   input.resetAutoSki();
+  input.resetZoom();
   input.setLookAngles(h.yaw, h.pitch);
+  prevHumanGrounded = h.grounded;
+  prevHumanVy = h.vel.y;
 
   finishedRun = null;
   finishedIsNewPb = false;
@@ -963,6 +966,8 @@ input.setMenuOpen(true);
 
 let lastTimeMs = performance.now();
 let accumulator = 0;
+let prevHumanGrounded = true;
+let prevHumanVy = 0;
 
 function frame(nowMs: number): void {
   const frameDt = Math.min(0.05, Math.max(0, (nowMs - lastTimeMs) / 1000));
@@ -1005,7 +1010,13 @@ function frame(nowMs: number): void {
       const h = world.getHuman();
       const summary = timeTrial.recordPostStep(h, events);
 
-      renderer.ingestEvents(events, h.id);
+      if (!prevHumanGrounded && h.grounded && prevHumanVy < -7.5) {
+        sound.playTouchdown(-prevHumanVy);
+      }
+      prevHumanGrounded = h.grounded;
+      prevHumanVy = h.vel.y;
+
+      renderer.ingestEvents(events, h.id, h.pos);
       hud.ingestEvents(events, world, nowMs);
       haptics.ingestEvents(events, h, nowMs);
       dispatchSoundEvents(events, h);
@@ -1020,11 +1031,17 @@ function frame(nowMs: number): void {
       const events = world.step(rawHumanInput, SIM_DT, remoteInputs);
       const h = world.getHuman();
 
+      if (!prevHumanGrounded && h.grounded && prevHumanVy < -7.5) {
+        sound.playTouchdown(-prevHumanVy);
+      }
+      prevHumanGrounded = h.grounded;
+      prevHumanVy = h.vel.y;
+
       if (netRole === 'host') {
         net.hostAfterStep(world, events, nowMs);
       }
 
-      renderer.ingestEvents(events, h.id);
+      renderer.ingestEvents(events, h.id, h.pos);
       hud.ingestEvents(events, world, nowMs);
       haptics.ingestEvents(events, h, nowMs);
       dispatchSoundEvents(events, h);
@@ -1049,6 +1066,24 @@ function frame(nowMs: number): void {
   }
 
   const h = world.getHuman();
+  if (hud.isMenuOpen() || !h.alive || renderer.thirdPerson || h.vehicleId != null) {
+    input.resetZoom();
+  }
+  const activeZoom = input.getZoomLevel();
+
+  const lookFwd = forwardFromYawPitch(h.yaw, h.pitch);
+  sound.updateListener({ x: h.pos.x, y: h.pos.y + 1.65, z: h.pos.z }, lookFwd, {
+    x: 0,
+    y: 1,
+    z: 0,
+  });
+  sound.updatePassingProjectiles(world.projectiles, h);
+
+  const flagActive =
+    world.config.mode === 'ctf'
+      ? !world.flags[0].atHome || !world.flags[1].atHome
+      : world.config.mode === 'rabbit' && world.rabbitHolderId === h.id;
+
   sound.updateContinuous({
     speedKmh: len3(h.vel.x, h.vel.y, h.vel.z) * MS_TO_KMH,
     grounded: h.grounded,
@@ -1056,6 +1091,7 @@ function frame(nowMs: number): void {
     jetting: h.jetting,
     downjetting: h.downjetting,
     alive: h.alive,
+    flagActive,
   });
 
   haptics.dispatch({
@@ -1068,7 +1104,12 @@ function frame(nowMs: number): void {
     nowMs,
   });
 
-  renderer.render(world, frameDt, netRole === 'guest' ? net.prediction.smoothOffset : undefined);
+  renderer.render(
+    world,
+    frameDt,
+    netRole === 'guest' ? net.prediction.smoothOffset : undefined,
+    activeZoom,
+  );
   const tacticalMarkers = hud.isMenuOpen()
     ? []
     : renderer.computeTacticalMarkers(world, ghostSample, activeGhostLabel);
@@ -1113,6 +1154,7 @@ function frame(nowMs: number): void {
     ttSnapshot,
     ghostSample ? { x: ghostSample.x, z: ghostSample.z } : null,
     nowMs,
+    activeZoom,
   );
 
   requestAnimationFrame(frame);
@@ -1126,11 +1168,11 @@ function dispatchSoundEvents(
     if (ev.type === 'weapon_fire' && ev.weaponId && ev.pos) {
       const d = dist3(h.pos, ev.pos);
       const vol = ev.actorId === h.id ? 1.0 : Math.max(0, 1 - d / 160) * 0.65;
-      sound.playWeaponFire(ev.weaponId, vol);
+      sound.playWeaponFire(ev.weaponId, vol, ev.actorId === h.id ? undefined : ev.pos);
     } else if (ev.type === 'explosion' && ev.pos) {
       const d = dist3(h.pos, ev.pos);
       const vol = Math.max(0, 1 - d / 220);
-      sound.playExplosion(vol, ev.radius ?? 10);
+      sound.playExplosion(vol, ev.radius ?? 10, ev.pos);
     } else if (ev.type === 'hit' && ev.actorId === h.id && ev.targetId !== h.id) {
       sound.playHitmarker(Boolean(ev.isDirect), ev.value ?? 200);
     } else if (ev.type === 'hit' && ev.targetId === h.id && ev.actorId !== h.id) {

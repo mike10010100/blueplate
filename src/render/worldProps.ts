@@ -8,6 +8,7 @@ export interface AnimatedWorldProps {
   root: THREE.Group;
   radarDishes: THREE.Object3D[];
   holoRings: THREE.Object3D[];
+  nonCasters: THREE.Object3D[];
 }
 
 /**
@@ -22,6 +23,7 @@ export function buildKatabaticWorldProps(
   const root = new THREE.Group();
   const radarDishes: THREE.Object3D[] = [];
   const holoRings: THREE.Object3D[] = [];
+  const nonCasters: THREE.Object3D[] = [];
 
   const alloyDark = createFacetAlloyMaterial({
     color: 0x354d69,
@@ -89,12 +91,14 @@ export function buildKatabaticWorldProps(
     ring.position.y = 15.8;
     grp.add(ring);
     holoRings.push(ring);
+    nonCasters.push(ring);
 
     root.add(grp);
   }
 
   // 3. Instanced Biome Foliage / Desert Hoodoos / Volcanic Spires
-  buildInstancedPines(root, map);
+  const treeShadows = buildInstancedPines(root, map);
+  nonCasters.push(treeShadows);
 
   // 4. Instanced Faceted Boulders
   buildInstancedRocks(root, map);
@@ -103,7 +107,7 @@ export function buildKatabaticWorldProps(
   buildDistantMountainRing(root, map);
 
   scene.add(root);
-  return { root, radarDishes, holoRings };
+  return { root, radarDishes, holoRings, nonCasters };
 }
 
 function buildSculptedStructure(
@@ -267,7 +271,7 @@ function buildSculptedStructure(
   parent.add(grp);
 }
 
-function buildInstancedPines(parent: THREE.Object3D, map: MapDefinition): void {
+function buildInstancedPines(parent: THREE.Object3D, map: MapDefinition): THREE.Object3D {
   const rng = new DetRng(4242);
   const positions: Array<{ x: number; y: number; z: number; scale: number; rot: number }> = [];
   const lim = map.halfExtent * 0.78;
@@ -386,6 +390,7 @@ function buildInstancedPines(parent: THREE.Object3D, map: MapDefinition): void {
     mShadow.setMatrixAt(i, dummy.matrix);
   }
   parent.add(mShadow, mTrunk, mTier1, mTier2, mCap);
+  return mShadow;
 }
 
 function buildInstancedRocks(parent: THREE.Object3D, map: MapDefinition): void {

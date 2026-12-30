@@ -68,6 +68,8 @@ export class InputManager {
   private keys = new Set<string>();
   private mouseLeft = false;
   private mouseRight = false;
+  private middleMouseHeld = false;
+  private zoomLevel: 1 | 2 | 4 = 1;
   private pointerLocked = false;
   private menuOpen = true;
   private suspendedForRemap = false;
@@ -90,6 +92,7 @@ export class InputManager {
   private prevPadGrenade = false;
   private prevPadPack = false;
   private prevPadSwap = false;
+  private prevPadZoom = false;
   private prevPadThrowFlag = false;
   private prevPadCam = false;
   private prevPadMenu = false;
@@ -120,12 +123,27 @@ export class InputManager {
     this.autoSkiActive = this.usingGamepad && this.bindings.autoSkiOnSpawn;
   }
 
+  getZoomLevel(): 1 | 2 | 4 {
+    return this.zoomLevel === 1 && this.middleMouseHeld ? 2 : this.zoomLevel;
+  }
+
+  resetZoom(): void {
+    this.zoomLevel = 1;
+    this.middleMouseHeld = false;
+  }
+
+  private getZoomSensitivityScale(): number {
+    const z = this.getZoomLevel();
+    return z === 4 ? 0.24 : z === 2 ? 0.46 : 1.0;
+  }
+
   setSuspendedForRemap(suspended: boolean): void {
     this.suspendedForRemap = suspended;
     if (suspended) {
       this.keys.clear();
       this.mouseLeft = false;
       this.mouseRight = false;
+      this.middleMouseHeld = false;
     } else {
       this.syncPadEdges();
     }
@@ -138,6 +156,7 @@ export class InputManager {
       this.keys.clear();
       this.mouseLeft = false;
       this.mouseRight = false;
+      this.resetZoom();
       if (document.pointerLockElement === this.canvas) {
         document.exitPointerLock();
       }
@@ -189,6 +208,7 @@ export class InputManager {
     this.prevPadGrenade = isGamepadActionPressed(pad, g.grenade, dz);
     this.prevPadPack = isGamepadActionPressed(pad, g.pack, dz);
     this.prevPadSwap = isGamepadActionPressed(pad, g.swapWeapon, dz);
+    this.prevPadZoom = isGamepadActionPressed(pad, g.zoom, dz);
     this.prevPadThrowFlag = isGamepadActionPressed(pad, g.throwFlag, dz);
     this.prevPadCam = isGamepadActionPressed(pad, g.camera, dz);
     this.prevPadMenu = isGamepadActionPressed(pad, g.menu, dz);
@@ -242,7 +262,7 @@ export class InputManager {
       dz,
       this.bindings.lookSensitivity,
       this.bindings.invertY,
-      aimSlowdown,
+      aimSlowdown * this.getZoomSensitivityScale(),
     );
     if (look.active) {
       this.usingGamepad = true;
@@ -257,6 +277,7 @@ export class InputManager {
     const curGrenade = isGamepadActionPressed(pad, g.grenade, dz);
     const curPack = isGamepadActionPressed(pad, g.pack, dz);
     const curSwap = isGamepadActionPressed(pad, g.swapWeapon, dz);
+    const curZoom = isGamepadActionPressed(pad, g.zoom, dz);
     const curThrowFlag = isGamepadActionPressed(pad, g.throwFlag, dz);
     const curCam = isGamepadActionPressed(pad, g.camera, dz);
     const curRespawn = isGamepadActionPressed(pad, g.respawn, dz);
@@ -283,6 +304,10 @@ export class InputManager {
       if (curSwap && !this.prevPadSwap) {
         this.usingGamepad = true;
         this.weaponSlot = this.weaponSlot === 0 ? 1 : 0;
+      }
+      if (curZoom && !this.prevPadZoom) {
+        this.usingGamepad = true;
+        this.zoomLevel = this.zoomLevel === 1 ? 2 : this.zoomLevel === 2 ? 4 : 1;
       }
       if (curThrowFlag && !this.prevPadThrowFlag) {
         this.usingGamepad = true;
@@ -312,6 +337,7 @@ export class InputManager {
     this.prevPadGrenade = curGrenade;
     this.prevPadPack = curPack;
     this.prevPadSwap = curSwap;
+    this.prevPadZoom = curZoom;
     this.prevPadThrowFlag = curThrowFlag;
     this.prevPadCam = curCam;
     this.prevPadRespawn = curRespawn;
@@ -410,6 +436,7 @@ export class InputManager {
       if (!this.pointerLocked) {
         this.mouseLeft = false;
         this.mouseRight = false;
+        this.middleMouseHeld = false;
       }
       this.callbacks.onPointerLockChange(this.pointerLocked);
     });
@@ -426,9 +453,10 @@ export class InputManager {
       }
       const dx = clamp(e.movementX, -140, 140);
       const dy = clamp(e.movementY, -140, 140);
-      this.yaw -= dx * this.bindings.mouseSensitivity;
+      const sens = this.bindings.mouseSensitivity * this.getZoomSensitivityScale();
+      this.yaw -= dx * sens;
       const sign = this.bindings.invertY ? 1 : -1;
-      this.pitch = clamp(this.pitch + dy * this.bindings.mouseSensitivity * sign, -1.48, 1.48);
+      this.pitch = clamp(this.pitch + dy * sens * sign, -1.48, 1.48);
     });
 
     this.canvas.addEventListener('mousedown', (e) => {
@@ -438,11 +466,16 @@ export class InputManager {
         this.canvas.requestPointerLock?.();
       }
       if (e.button === 0) this.mouseLeft = true;
+      if (e.button === 1) {
+        e.preventDefault();
+        this.middleMouseHeld = true;
+      }
       if (e.button === 2) this.mouseRight = true;
     });
 
     window.addEventListener('mouseup', (e) => {
       if (e.button === 0) this.mouseLeft = false;
+      if (e.button === 1) this.middleMouseHeld = false;
       if (e.button === 2) this.mouseRight = false;
     });
 
@@ -497,6 +530,10 @@ export class InputManager {
         if (e.code === 'Digit2') this.weaponSlot = 1;
         if (this.isKeyBound('toggleSki', e.code)) this.autoSkiActive = !this.autoSkiActive;
         if (this.isKeyBound('swapWeapon', e.code)) this.weaponSlot = this.weaponSlot === 0 ? 1 : 0;
+        if (this.isKeyBound('zoom', e.code)) {
+          e.preventDefault();
+          this.zoomLevel = this.zoomLevel === 1 ? 2 : this.zoomLevel === 2 ? 4 : 1;
+        }
         if (this.isKeyBound('grenade', e.code)) this.pendingGrenade = true;
         if (this.isKeyBound('pack', e.code)) this.pendingPack = true;
         if (this.isKeyBound('throwFlag', e.code)) this.pendingThrowFlag = true;
@@ -522,6 +559,7 @@ export class InputManager {
       this.keys.clear();
       this.mouseLeft = false;
       this.mouseRight = false;
+      this.middleMouseHeld = false;
     });
   }
 }

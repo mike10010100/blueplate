@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ARMOR_CLASSES } from '../src/content/loadouts';
 import { len3, MS_TO_KMH, SIM_DT } from '../src/sim/detMath';
 import { KATABATIC_SPIRE } from '../src/sim/terrain';
 import { neutralInput } from '../src/sim/types';
@@ -214,5 +215,50 @@ describe('blueplate 120 Hz skiing, downjet, and impulse physics', () => {
     const turnDegDive = (Math.atan2(-pDive.vel.x, -pDive.vel.z) * 180) / Math.PI;
     expect(pDive.vel.y).toBeLessThan(-25); // Dives sharply downward!
     expect(turnDegDive).toBeGreaterThan(20); // Actively steers dive trajectory left!
+  });
+
+  it('uses vertical capsule hitboxes matching helmet-to-boot exo-suit geometry', () => {
+    const testShot = (offsetX: number, targetYOffset: number) => {
+      const w = new GameWorld({ mode: 'tdm', botsPerTeam: 1, seed: 77 });
+      const h = w.getHuman();
+      const enemy = w.players.find((p) => p.team !== h.team);
+      expect(enemy).toBeDefined();
+      if (!enemy) return false;
+
+      const armor = ARMOR_CLASSES[h.armorClass];
+      const baseY = KATABATIC_SPIRE.heightAt(0, 0) + 28;
+      // Place shooter so projectile muzzle (y + eyeHeight - 0.14) travels horizontally at targetYOffset above enemy feet
+      const enemyFeetY = baseY + (armor.eyeHeight - 0.14) - targetYOffset;
+      h.pos = { x: 0, y: baseY, z: 14 };
+      h.vel = { x: 0, y: 0, z: 0 };
+      h.fireCooldown = 0;
+      enemy.pos = { x: offsetX, y: enemyFeetY, z: 0 };
+      enemy.vel = { x: 0, y: 0, z: 0 };
+      enemy.grounded = false;
+
+      const fireInp = neutralInput(0, 0);
+      fireInp.fire = true;
+      let directHit = false;
+      for (let i = 0; i < 40; i++) {
+        const evs = w.step(i === 0 ? fireInp : neutralInput(0, 0), SIM_DT);
+        if (
+          evs.some(
+            (e) =>
+              e.type === 'hit' &&
+              e.actorId === h.id &&
+              e.targetId === enemy.id &&
+              Boolean(e.isDirect),
+          )
+        ) {
+          directHit = true;
+        }
+      }
+      return directHit;
+    };
+
+    const enemyArmor = ARMOR_CLASSES.light;
+    expect(testShot(0, enemyArmor.height - 0.15)).toBe(true); // Helmet direct hit
+    expect(testShot(0, 0.25)).toBe(true); // Ski-boot direct hit
+    expect(testShot(enemyArmor.radius + 1.1, enemyArmor.height * 0.5)).toBe(false); // Clean lateral miss
   });
 });

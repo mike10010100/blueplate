@@ -31,6 +31,7 @@ export type GameAction =
   | 'grenade'
   | 'pack'
   | 'swapWeapon'
+  | 'zoom'
   | 'throwFlag'
   | 'camera'
   | 'menu'
@@ -67,6 +68,11 @@ export const GAME_ACTIONS: ReadonlyArray<{
   },
   { id: 'jump', label: 'JUMP / HOP', desc: 'Universal jump off flat ground (✕ / C)' },
   { id: 'swapWeapon', label: 'SWAP WEAPON', desc: 'Switch Primary / Secondary (△ / 1-2)' },
+  {
+    id: 'zoom',
+    label: 'OPTICAL ZOOM (2×/4×)',
+    desc: 'Cycle 2× / 4× visor magnification (R3 / Alt / MMB hold)',
+  },
   { id: 'pack', label: 'PACK ABILITY', desc: 'Thrust dash or Shield toggle (□ / Q)' },
   { id: 'throwFlag', label: 'PASS / THROW FLAG', desc: 'Midair CTF flag pass (D-Pad ↑ / F)' },
   {
@@ -149,6 +155,7 @@ export function createDefaultBindings(): ControlBindings {
       grenade: ['KeyG'],
       pack: ['KeyQ', 'KeyE'],
       swapWeapon: ['KeyT'],
+      zoom: ['AltLeft'],
       throwFlag: ['KeyF'],
       camera: ['KeyX'],
       menu: ['Tab', 'KeyB'],
@@ -167,10 +174,8 @@ export function createDefaultBindings(): ControlBindings {
       fire: [{ kind: 'button', index: 7 }], // R2 / RT (Universal FPS Fire!)
       grenade: [{ kind: 'button', index: 5 }], // R1 / RB (Universal FPS Grenade / Nitron!)
       jump: [{ kind: 'button', index: 0 }], // Cross / A (Universal Jump!)
-      pack: [
-        { kind: 'button', index: 2 }, // Square / X
-        { kind: 'button', index: 11 }, // R3
-      ],
+      pack: [{ kind: 'button', index: 2 }], // Square / X
+      zoom: [{ kind: 'button', index: 11 }], // R3 / RS (Tribes 2× / 4× Optics!)
       swapWeapon: [{ kind: 'button', index: 3 }], // Triangle / Y (Universal Weapon Swap!)
       throwFlag: [{ kind: 'button', index: 12 }], // D-Pad Up
       camera: [{ kind: 'button', index: 13 }], // D-Pad Down
@@ -266,11 +271,18 @@ export function loadControlBindings(): ControlBindings {
       }
     }
     if (parsed.gamepad && typeof parsed.gamepad === 'object') {
+      const hadExplicitZoom = Array.isArray(parsed.gamepad.zoom);
       for (const act of GAME_ACTIONS) {
         const list = parsed.gamepad[act.id];
         if (Array.isArray(list)) {
           merged.gamepad[act.id] = list.filter(isValidGamepadBinding).slice(0, 3);
         }
+      }
+      // Migrate pre-zoom saved profiles so R3 moves cleanly from Pack to Optical Zoom
+      if (!hadExplicitZoom) {
+        merged.gamepad.pack = merged.gamepad.pack.filter(
+          (b) => !(b.kind === 'button' && b.index === 11),
+        );
       }
     }
     if (parsed.rmbAction === 'ski' || parsed.rmbAction === 'jet') {

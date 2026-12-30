@@ -1,24 +1,32 @@
-import { clamp } from '../sim/detMath';
+import { clamp, dist3, horizontalBasis, type Vec3 } from '../sim/detMath';
+import type { PlayerState, ProjectileState } from '../sim/types';
 
 /**
- * Pure Web Audio Procedural Synthesizer for BLUEPLATE:
- * - Speed-modulated wind rush (0-350 km/h)
- * - Ground ski-hover harmonic hum
- * - Jetpack turbine roar + Legions-style Downjet deep bass thrust
- * - Iconic Spinfusor "thwomp-whirrr", Chaingun pulse, Mortar thoom, Nitron crack
- * - Crisp hitmarker tick, triumphant BLUE PLATE SPECIAL harmonic chord, and VGS radio chirp
+ * Pure Web Audio Spatial 3D Procedural Synthesizer for BLUEPLATE:
+ * - 3D Web Audio listener + equalpower inverse-distance PannerNode spatialization
+ * - Speed-modulated wind rush (0-350 km/h), ski-hover hum & bandpass grit snow-carve
+ * - Jetpack turbine roar, Legions-style Downjet sub-bass & flag-chase tension pad
+ * - Layered weapon acoustics (Spinfusor rail-snap + thwomp + dual whir, Chaingun click, Mortar thoom/clunk, Bolt snap, Rail crack)
+ * - Bandpass + valley-boom explosions, touchdown boot thump + gravel crunch, Doppler disc fly-by WHOOOSH
+ * - Crisp hitmarker tick, kill double-bell, BLUE PLATE SPECIAL triad, and VGS radio chirp
  */
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private noiseBuf: AudioBuffer | null = null;
   private windGain: GainNode | null = null;
   private windFilter: BiquadFilterNode | null = null;
   private skiGain: GainNode | null = null;
   private skiOsc: OscillatorNode | null = null;
+  private skiGritGain: GainNode | null = null;
+  private skiGritFilter: BiquadFilterNode | null = null;
   private jetGain: GainNode | null = null;
   private jetFilter: BiquadFilterNode | null = null;
   private downjetGain: GainNode | null = null;
   private downjetOsc: OscillatorNode | null = null;
+  private chaseGain: GainNode | null = null;
+  private chaseOsc: OscillatorNode | null = null;
+  private passingProjIds = new Set<number>();
 
   private muted = false;
   private voiceEnabled = true;
@@ -45,12 +53,13 @@ export class SoundEngine {
       master.connect(ctx.destination);
       this.masterGain = master;
 
-      // Shared looping white noise buffer for wind, jetpack, explosions
+      // Shared looping white noise buffer for wind, grit, jetpack, weapons, explosions & fly-bys
       const noiseBuf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
       const ch = noiseBuf.getChannelData(0);
       for (let i = 0; i < ch.length; i++) {
         ch[i] = Math.random() * 2 - 1;
       }
+      this.noiseBuf = noiseBuf;
 
       // 1. Speed Wind Rush
       const windSrc = ctx.createBufferSource();
@@ -81,6 +90,21 @@ export class SoundEngine {
       this.skiOsc = skiOsc;
       this.skiGain = skiGain;
 
+      // 2b. Continuous Ski Snow/Gravel Grit Noise
+      const gritSrc = ctx.createBufferSource();
+      gritSrc.buffer = noiseBuf;
+      gritSrc.loop = true;
+      const gritFilter = ctx.createBiquadFilter();
+      gritFilter.type = 'bandpass';
+      gritFilter.frequency.value = 1100;
+      gritFilter.Q.value = 1.6;
+      const gritGain = ctx.createGain();
+      gritGain.gain.value = 0;
+      gritSrc.connect(gritFilter).connect(gritGain).connect(master);
+      gritSrc.start();
+      this.skiGritFilter = gritFilter;
+      this.skiGritGain = gritGain;
+
       // 3. Jetpack Turbine Roar
       const jetSrc = ctx.createBufferSource();
       jetSrc.buffer = noiseBuf;
@@ -109,8 +133,77 @@ export class SoundEngine {
       djOsc.start();
       this.downjetOsc = djOsc;
       this.downjetGain = djGain;
+
+      // 5. Subtle Flag-Chase Tension Drone
+      const chaseOsc = ctx.createOscillator();
+      chaseOsc.type = 'sawtooth';
+      chaseOsc.frequency.value = 82.41; // E2
+      const chaseFilter = ctx.createBiquadFilter();
+      chaseFilter.type = 'lowpass';
+      chaseFilter.frequency.value = 210;
+      const chaseGain = ctx.createGain();
+      chaseGain.gain.value = 0;
+      chaseOsc.connect(chaseFilter).connect(chaseGain).connect(master);
+      chaseOsc.start();
+      this.chaseOsc = chaseOsc;
+      this.chaseGain = chaseGain;
     } catch {
       this.ctx = null;
+    }
+  }
+
+  private connectSpatial(source: AudioNode, worldPos?: Vec3): void {
+    if (!this.ctx || !this.masterGain) return;
+    if (worldPos && typeof this.ctx.createPanner === 'function') {
+      const panner = this.ctx.createPanner();
+      panner.panningModel = 'equalpower';
+      panner.distanceModel = 'inverse';
+      panner.refDistance = 16;
+      panner.maxDistance = 260;
+      panner.rolloffFactor = 1.15;
+      if ('positionX' in panner) {
+        panner.positionX.value = worldPos.x;
+        panner.positionY.value = worldPos.y;
+        panner.positionZ.value = worldPos.z;
+      } else {
+        (
+          panner as PannerNode & { setPosition: (x: number, y: number, z: number) => void }
+        ).setPosition(worldPos.x, worldPos.y, worldPos.z);
+      }
+      source.connect(panner).connect(this.masterGain);
+    } else {
+      source.connect(this.masterGain);
+    }
+  }
+
+  updateListener(pos: Vec3, fwd: Vec3, up: Vec3): void {
+    if (!this.ctx) return;
+    const l = this.ctx.listener;
+    if ('positionX' in l) {
+      const t = this.ctx.currentTime;
+      l.positionX.setValueAtTime(pos.x, t);
+      l.positionY.setValueAtTime(pos.y, t);
+      l.positionZ.setValueAtTime(pos.z, t);
+      l.forwardX.setValueAtTime(fwd.x, t);
+      l.forwardY.setValueAtTime(fwd.y, t);
+      l.forwardZ.setValueAtTime(fwd.z, t);
+      l.upX.setValueAtTime(up.x, t);
+      l.upY.setValueAtTime(up.y, t);
+      l.upZ.setValueAtTime(up.z, t);
+    } else {
+      const leg = l as AudioListener & {
+        setPosition: (x: number, y: number, z: number) => void;
+        setOrientation: (
+          fx: number,
+          fy: number,
+          fz: number,
+          ux: number,
+          uy: number,
+          uz: number,
+        ) => void;
+      };
+      leg.setPosition(pos.x, pos.y, pos.z);
+      leg.setOrientation(fwd.x, fwd.y, fwd.z, up.x, up.y, up.z);
     }
   }
 
@@ -136,6 +229,7 @@ export class SoundEngine {
     jetting: boolean;
     downjetting: boolean;
     alive: boolean;
+    flagActive?: boolean;
   }): void {
     if (
       !this.ctx ||
@@ -154,8 +248,10 @@ export class SoundEngine {
     if (!params.alive) {
       this.windGain.gain.setTargetAtTime(0, t, 0.08);
       this.skiGain.gain.setTargetAtTime(0, t, 0.05);
+      this.skiGritGain?.gain.setTargetAtTime(0, t, 0.05);
       this.jetGain.gain.setTargetAtTime(0, t, 0.05);
       this.downjetGain.gain.setTargetAtTime(0, t, 0.05);
+      this.chaseGain?.gain.setTargetAtTime(0, t, 0.14);
       return;
     }
 
@@ -163,100 +259,348 @@ export class SoundEngine {
     this.windGain.gain.setTargetAtTime(speedNorm * 0.24, t, 0.08);
     this.windFilter.frequency.setTargetAtTime(240 + speedNorm * 1200, t, 0.08);
 
-    const skiVol =
-      params.grounded && params.skiing && params.speedKmh > 18 ? 0.05 + speedNorm * 0.14 : 0;
+    const isSkiSliding = params.grounded && params.skiing && params.speedKmh > 18;
+    const skiVol = isSkiSliding ? 0.05 + speedNorm * 0.14 : 0;
     this.skiGain.gain.setTargetAtTime(skiVol, t, 0.05);
     this.skiOsc.frequency.setTargetAtTime(95 + speedNorm * 195, t, 0.05);
+
+    if (this.skiGritGain && this.skiGritFilter) {
+      this.skiGritGain.gain.setTargetAtTime(isSkiSliding ? 0.055 + speedNorm * 0.13 : 0, t, 0.045);
+      this.skiGritFilter.frequency.setTargetAtTime(900 + speedNorm * 1300, t, 0.06);
+    }
 
     this.jetGain.gain.setTargetAtTime(params.jetting ? 0.28 : 0, t, 0.04);
     this.jetFilter.frequency.setTargetAtTime(params.jetting ? 560 + speedNorm * 320 : 380, t, 0.05);
 
     this.downjetGain.gain.setTargetAtTime(params.downjetting ? 0.24 : 0, t, 0.035);
     this.downjetOsc.frequency.setTargetAtTime(58 + speedNorm * 34, t, 0.05);
+
+    if (this.chaseGain && this.chaseOsc) {
+      const pulse = 0.72 + 0.28 * Math.sin(t * 7.2);
+      this.chaseGain.gain.setTargetAtTime(params.flagActive ? 0.045 * pulse : 0, t, 0.18);
+      this.chaseOsc.frequency.setTargetAtTime(
+        params.flagActive ? 82.41 + speedNorm * 16 : 82.41,
+        t,
+        0.2,
+      );
+    }
   }
 
-  playWeaponFire(weaponId: string, volume = 1.0): void {
+  private playNoiseBurst(params: {
+    duration: number;
+    gain: number;
+    filterType: BiquadFilterType;
+    freqStart: number;
+    freqEnd: number;
+    q?: number;
+    worldPos?: Vec3;
+    pan?: number;
+  }): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuf) return;
+    const t = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = params.filterType;
+    filter.Q.value = params.q ?? 1.0;
+    filter.frequency.setValueAtTime(params.freqStart, t);
+    filter.frequency.exponentialRampToValueAtTime(
+      Math.max(20, params.freqEnd),
+      t + params.duration,
+    );
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(params.gain, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + params.duration);
+    src.connect(filter).connect(gain);
+
+    if (params.pan !== undefined && typeof this.ctx.createStereoPanner === 'function') {
+      const st = this.ctx.createStereoPanner();
+      st.pan.value = clamp(params.pan, -1, 1);
+      gain.connect(st).connect(this.masterGain);
+    } else {
+      this.connectSpatial(gain, params.worldPos);
+    }
+
+    const offset = Math.random() * 1.2;
+    src.start(t, offset, params.duration + 0.04);
+  }
+
+  playWeaponFire(weaponId: string, volume = 1.0, worldPos?: Vec3): void {
     if (!this.ctx || !this.masterGain || this.muted || volume <= 0.02) return;
     const t = this.ctx.currentTime;
     const v = clamp(volume, 0, 1);
 
     if (weaponId.includes('spinfusor')) {
-      // Iconic Spinfusor THWOMP + spinning disc WHIRRR!
+      // Iconic Spinfusor: electromagnetic rail-snap + THWOMP + dual-harmonic spinning disc WHIRRR!
+      this.playNoiseBurst({
+        duration: 0.085,
+        gain: 0.24 * v,
+        filterType: 'bandpass',
+        freqStart: 2200,
+        freqEnd: 460,
+        q: 1.3,
+        worldPos,
+      });
+
       const thump = this.ctx.createOscillator();
       const thumpGain = this.ctx.createGain();
       thump.type = 'sine';
-      thump.frequency.setValueAtTime(195, t);
-      thump.frequency.exponentialRampToValueAtTime(52, t + 0.16);
-      thumpGain.gain.setValueAtTime(0.45 * v, t);
-      thumpGain.gain.exponentialRampToValueAtTime(0.001, t + 0.19);
-      thump.connect(thumpGain).connect(this.masterGain);
+      thump.frequency.setValueAtTime(205, t);
+      thump.frequency.exponentialRampToValueAtTime(48, t + 0.18);
+      thumpGain.gain.setValueAtTime(0.46 * v, t);
+      thumpGain.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+      thump.connect(thumpGain);
+      this.connectSpatial(thumpGain, worldPos);
       thump.start(t);
-      thump.stop(t + 0.2);
+      thump.stop(t + 0.21);
 
-      const whir = this.ctx.createOscillator();
+      const whirA = this.ctx.createOscillator();
+      const whirB = this.ctx.createOscillator();
       const whirGain = this.ctx.createGain();
-      whir.type = 'sawtooth';
-      whir.frequency.setValueAtTime(620, t);
-      whir.frequency.exponentialRampToValueAtTime(1320, t + 0.11);
-      whir.frequency.exponentialRampToValueAtTime(420, t + 0.28);
-      whirGain.gain.setValueAtTime(0.14 * v, t);
+      whirA.type = 'sawtooth';
+      whirB.type = 'triangle';
+      whirA.frequency.setValueAtTime(610, t);
+      whirA.frequency.exponentialRampToValueAtTime(1340, t + 0.11);
+      whirA.frequency.exponentialRampToValueAtTime(420, t + 0.28);
+      whirB.frequency.setValueAtTime(305, t);
+      whirB.frequency.exponentialRampToValueAtTime(670, t + 0.11);
+      whirB.frequency.exponentialRampToValueAtTime(210, t + 0.28);
+      whirGain.gain.setValueAtTime(0.13 * v, t);
       whirGain.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
-      whir.connect(whirGain).connect(this.masterGain);
-      whir.start(t);
-      whir.stop(t + 0.31);
+      whirA.connect(whirGain);
+      whirB.connect(whirGain);
+      this.connectSpatial(whirGain, worldPos);
+      whirA.start(t);
+      whirB.start(t);
+      whirA.stop(t + 0.31);
+      whirB.stop(t + 0.31);
     } else if (weaponId === 'chaingun') {
+      // Transient mechanical bolt click + crisp brass-pulse pop
+      this.playNoiseBurst({
+        duration: 0.03,
+        gain: 0.2 * v,
+        filterType: 'highpass',
+        freqStart: 1900,
+        freqEnd: 950,
+        q: 1.0,
+        worldPos,
+      });
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
       osc.type = 'square';
-      osc.frequency.setValueAtTime(340, t);
-      osc.frequency.exponentialRampToValueAtTime(110, t + 0.055);
-      gain.gain.setValueAtTime(0.16 * v, t);
+      osc.frequency.setValueAtTime(360, t);
+      osc.frequency.exponentialRampToValueAtTime(105, t + 0.055);
+      gain.gain.setValueAtTime(0.15 * v, t);
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
-      osc.connect(gain).connect(this.masterGain);
+      osc.connect(gain);
+      this.connectSpatial(gain, worldPos);
       osc.start(t);
       osc.stop(t + 0.065);
     } else if (weaponId === 'fusion_mortar') {
+      // Hollow deep mortar THOOM + metallic chamber clunk
+      this.playNoiseBurst({
+        duration: 0.12,
+        gain: 0.26 * v,
+        filterType: 'bandpass',
+        freqStart: 520,
+        freqEnd: 180,
+        q: 1.8,
+        worldPos,
+      });
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
       osc.type = 'triangle';
-      osc.frequency.setValueAtTime(135, t);
-      osc.frequency.exponentialRampToValueAtTime(38, t + 0.32);
-      gain.gain.setValueAtTime(0.55 * v, t);
-      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
-      osc.connect(gain).connect(this.masterGain);
+      osc.frequency.setValueAtTime(138, t);
+      osc.frequency.exponentialRampToValueAtTime(36, t + 0.34);
+      gain.gain.setValueAtTime(0.56 * v, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+      osc.connect(gain);
+      this.connectSpatial(gain, worldPos);
       osc.start(t);
-      osc.stop(t + 0.36);
-    } else {
-      // Bolt / Sniper / Nitron throw
+      osc.stop(t + 0.37);
+    } else if (weaponId === 'bxt_sniper') {
+      // Phase Rail capacitor crack + whine + low sub tail
+      this.playNoiseBurst({
+        duration: 0.09,
+        gain: 0.3 * v,
+        filterType: 'bandpass',
+        freqStart: 3200,
+        freqEnd: 540,
+        q: 1.1,
+        worldPos,
+      });
+      const whine = this.ctx.createOscillator();
+      const whineGain = this.ctx.createGain();
+      whine.type = 'sawtooth';
+      whine.frequency.setValueAtTime(1180, t);
+      whine.frequency.exponentialRampToValueAtTime(210, t + 0.22);
+      whineGain.gain.setValueAtTime(0.2 * v, t);
+      whineGain.gain.exponentialRampToValueAtTime(0.001, t + 0.23);
+      whine.connect(whineGain);
+      this.connectSpatial(whineGain, worldPos);
+      whine.start(t);
+      whine.stop(t + 0.24);
+
+      const sub = this.ctx.createOscillator();
+      const subGain = this.ctx.createGain();
+      sub.type = 'sine';
+      sub.frequency.setValueAtTime(115, t);
+      sub.frequency.exponentialRampToValueAtTime(36, t + 0.28);
+      subGain.gain.setValueAtTime(0.32 * v, t);
+      subGain.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+      sub.connect(subGain);
+      this.connectSpatial(subGain, worldPos);
+      sub.start(t);
+      sub.stop(t + 0.31);
+    } else if (weaponId === 'bolt_launcher') {
+      // Electric snap + arcing discharge
+      this.playNoiseBurst({
+        duration: 0.1,
+        gain: 0.24 * v,
+        filterType: 'bandpass',
+        freqStart: 2400,
+        freqEnd: 600,
+        q: 1.5,
+        worldPos,
+      });
       const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
       osc.type = 'triangle';
-      osc.frequency.setValueAtTime(weaponId === 'bxt_sniper' ? 980 : 420, t);
+      osc.frequency.setValueAtTime(580, t);
+      osc.frequency.exponentialRampToValueAtTime(135, t + 0.16);
+      gain.gain.setValueAtTime(0.28 * v, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+      osc.connect(gain);
+      this.connectSpatial(gain, worldPos);
+      osc.start(t);
+      osc.stop(t + 0.19);
+    } else {
+      // Nitron / grenade throw
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(420, t);
       osc.frequency.exponentialRampToValueAtTime(150, t + 0.14);
       gain.gain.setValueAtTime(0.26 * v, t);
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
-      osc.connect(gain).connect(this.masterGain);
+      osc.connect(gain);
+      this.connectSpatial(gain, worldPos);
       osc.start(t);
       osc.stop(t + 0.17);
     }
   }
 
-  playExplosion(volume = 1.0, radius = 10): void {
+  playExplosion(volume = 1.0, radius = 10, worldPos?: Vec3): void {
     if (!this.ctx || !this.masterGain || this.muted || volume <= 0.03) return;
     const t = this.ctx.currentTime;
     const v = clamp(volume, 0, 1);
-    const dur = radius > 14 ? 0.55 : 0.34;
+    const big = radius > 14;
+    const dur = big ? 0.62 : 0.36;
 
+    // 1. Sub-bass concussive punch
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(radius > 14 ? 95 : 130, t);
-    osc.frequency.exponentialRampToValueAtTime(28, t + dur);
-    gain.gain.setValueAtTime(0.42 * v, t);
+    osc.frequency.setValueAtTime(big ? 92 : 128, t);
+    osc.frequency.exponentialRampToValueAtTime(26, t + dur);
+    gain.gain.setValueAtTime(0.46 * v, t);
     gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
-    osc.connect(gain).connect(this.masterGain);
+    osc.connect(gain);
+    this.connectSpatial(gain, worldPos);
     osc.start(t);
     osc.stop(t + dur + 0.02);
+
+    // 2. Bandpass white-noise crack (1200 -> 280 Hz, Q = 0.9)
+    this.playNoiseBurst({
+      duration: big ? 0.36 : 0.24,
+      gain: (big ? 0.44 : 0.34) * v,
+      filterType: 'bandpass',
+      freqStart: 1200,
+      freqEnd: 280,
+      q: 0.9,
+      worldPos,
+    });
+
+    // 3. Low-pass valley boom tail (240 Hz)
+    this.playNoiseBurst({
+      duration: big ? 0.85 : 0.5,
+      gain: (big ? 0.3 : 0.2) * v,
+      filterType: 'lowpass',
+      freqStart: 240,
+      freqEnd: 85,
+      q: 0.7,
+      worldPos,
+    });
+  }
+
+  playTouchdown(impactSpeedMs: number): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const intensity = clamp((impactSpeedMs - 6) / 28, 0.2, 1.0);
+
+    // Boot shock-absorber thump (95 -> 32 Hz)
+    const thump = this.ctx.createOscillator();
+    const thumpGain = this.ctx.createGain();
+    thump.type = 'sine';
+    thump.frequency.setValueAtTime(95, t);
+    thump.frequency.exponentialRampToValueAtTime(32, t + 0.14);
+    thumpGain.gain.setValueAtTime(0.32 * intensity, t);
+    thumpGain.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+    thump.connect(thumpGain).connect(this.masterGain);
+    thump.start(t);
+    thump.stop(t + 0.17);
+
+    // Filtered snow/gravel landing crunch (650 Hz, 0.11s)
+    this.playNoiseBurst({
+      duration: 0.11,
+      gain: 0.22 * intensity,
+      filterType: 'bandpass',
+      freqStart: 650,
+      freqEnd: 240,
+      q: 1.2,
+    });
+  }
+
+  updatePassingProjectiles(projectiles: readonly ProjectileState[], human: PlayerState): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const activeIds = new Set<number>();
+    const { rightX, rightZ } = horizontalBasis(human.yaw);
+
+    for (let i = 0; i < projectiles.length; i++) {
+      const proj = projectiles[i];
+      activeIds.add(proj.id);
+      if (proj.ownerId === human.id) continue;
+      if (
+        !proj.discShape &&
+        proj.weaponId !== 'fusion_mortar' &&
+        proj.weaponId !== 'bolt_launcher'
+      ) {
+        continue;
+      }
+      if (this.passingProjIds.has(proj.id)) continue;
+
+      const d = dist3(proj.pos, human.pos);
+      if (d < 15) {
+        this.passingProjIds.add(proj.id);
+        const dx = proj.pos.x - human.pos.x;
+        const dz = proj.pos.z - human.pos.z;
+        const pan = clamp((dx * rightX + dz * rightZ) / Math.max(4, d), -1, 1);
+        const vol = clamp(1 - d / 16, 0.2, 0.9) * 0.28;
+        this.playNoiseBurst({
+          duration: 0.18,
+          gain: vol,
+          filterType: 'bandpass',
+          freqStart: 880,
+          freqEnd: 260,
+          q: 2.2,
+          pan,
+        });
+      }
+    }
+
+    for (const id of this.passingProjIds) {
+      if (!activeIds.has(id)) this.passingProjIds.delete(id);
+    }
   }
 
   playHitmarker(isDirect: boolean, damage = 200): void {

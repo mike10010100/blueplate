@@ -14,6 +14,7 @@ import type {
 import { VEHICLE_SPECS } from '../sim/vehicles';
 import type { GameWorld } from '../sim/world';
 import {
+  animatePlayerRig,
   buildPlayerVisualRig,
   buildViewmodelRig,
   type PlayerVisualRig,
@@ -56,6 +57,7 @@ export interface TacticalScreenMarker {
 import {
   ALPINE_FOG_COLOR,
   ALPINE_FOG_DENSITY,
+  BIOME_ENV_UNIFORMS,
   createAlpineSkyMaterial,
   createAlpineTerrainMaterial,
   createBloomExtractMaterial,
@@ -136,6 +138,15 @@ export class BlueplateRenderer {
   private compositeMat: THREE.ShaderMaterial;
   private bloomQuad: THREE.Mesh;
 
+  // Real-time texel-snapped directional shadow map pass (RGBADepthPacking -> works on WebGL2/1 + InstancedMesh!)
+  private shadowTarget: THREE.WebGLRenderTarget;
+  private shadowCamera = new THREE.OrthographicCamera(-88, 88, 88, -88, 10, 520);
+  private shadowDepthMat = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+  private shadowCenter = new THREE.Vector3();
+  private shadowLightRight = new THREE.Vector3();
+  private shadowLightUp = new THREE.Vector3();
+  private shadowLightFwd = new THREE.Vector3();
+
   private playerRigs = new Map<number, PlayerVisualRig>();
   private projMeshes = new Map<number, THREE.Group>();
   private droneMeshes = new Map<number, THREE.Group>();
@@ -151,11 +162,18 @@ export class BlueplateRenderer {
 
   private viewmodel: ViewmodelRig;
   private vmRecoil = 0;
+  private vmSwapAnim = 0;
+  private lastWeaponId: WeaponId | null = null;
   private muzzleFlashTimer = 0;
   private trailEmitAccum = 0;
   private currentFov = 92;
   private cameraRoll = 0;
   private downjetTint = 0;
+  private wasHumanGrounded = true;
+  private prevHumanVelY = 0;
+  private camLandingDip = 0;
+  private camLandingDipVel = 0;
+  private camTrauma = 0;
   private elapsedSec = 0;
   private tmpProj = new THREE.Vector3();
   private tmpCamFwd = new THREE.Vector3();
@@ -223,6 +241,17 @@ export class BlueplateRenderer {
       Math.max(1, Math.floor(pxH / 4)),
       bloomOpts,
     );
+
+    // NearestFilter is critical with RGBADepthPacking so packed depth bytes are never blended linearly
+    this.shadowTarget = new THREE.WebGLRenderTarget(1024, 1024, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      type: THREE.UnsignedByteType,
+      samples: 0,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+    this.shadowTarget.texture.generateMipmaps = false;
 
     const quadGeo = new THREE.PlaneGeometry(2, 2);
     this.bloomExtractMat = createBloomExtractMaterial();
@@ -667,12 +696,21 @@ export class BlueplateRenderer {
     return g;
   }
 
-  ingestEvents(events: readonly SimEvent[], humanId: number): void {
+  ingestEvents(
+    events: readonly SimEvent[],
+    humanId: number,
+    humanPos?: { x: number; y: number; z: number },
+  ): void {
     this.vfx.ingestEvents(events);
     for (const ev of events) {
       if (ev.type === 'weapon_fire' && ev.actorId === humanId) {
         this.vmRecoil = 1.0;
         this.muzzleFlashTimer = 0.065;
+        if (ev.weaponId === 'fusion_mortar' || ev.weaponId === 'heavy_spinfusor') {
+          this.camTrauma = Math.min(1, this.camTrauma + 0.16);
+        } else if (ev.weaponId?.includes('spinfusor') || ev.weaponId === 'bolt_launcher') {
+          this.camTrauma = Math.min(1, this.camTrauma + 0.09);
+        }
         if (ev.weaponId && ev.weaponId in WEAPONS) {
           const spec = WEAPONS[ev.weaponId as WeaponId];
           this.viewmodel.muzzleLight.color.setHex(spec.colorHex);
@@ -680,8 +718,152 @@ export class BlueplateRenderer {
             spec.colorHex,
           );
         }
+      } else if (ev.type === 'explosion' && ev.pos && humanPos) {
+        const dx = ev.pos.x - humanPos.x;
+        const dy = ev.pos.y - humanPos.y;
+        const dz = ev.pos.z - humanPos.z;
+        const d = Math.hypot(dx, dy, dz);
+        if (d < 45) {
+          const amt = clamp((1 - d / 45) * 0.55, 0, 0.55);
+          this.camTrauma = Math.min(1, this.camTrauma + amt);
+        }
+      } else if (ev.type === 'hit' && ev.targetId === humanId && ev.actorId !== humanId) {
+        this.camTrauma = Math.min(1, this.camTrauma + 0.28);
       }
     }
+  }
+
+  private renderShadowPass(): void {
+    if (this.fallbackWebglMode) {
+      BIOME_ENV_UNIFORMS.uShadowEnabled.value = 0.0;
+      return;
+    }
+
+    // Anchor orthographic shadow box 44m ahead of the camera and snap in light-space to texel grid
+    this.camera.getWorldDirection(this.tmpCamFwd);
+    this.shadowCenter.set(
+      this.camera.position.x + this.tmpCamFwd.x * 44,
+      this.camera.position.y,
+      this.camera.position.z + this.tmpCamFwd.z * 44,
+    );
+
+    this.shadowLightFwd.copy(BIOME_ENV_UNIFORMS.uSunDir.value).normalize();
+    this.shadowLightRight.crossVectors(this.upVec, this.shadowLightFwd);
+    if (this.shadowLightRight.lengthSq() < 1e-4) {
+      this.shadowLightRight.set(1, 0, 0);
+    } else {
+      this.shadowLightRight.normalize();
+    }
+    this.shadowLightUp.crossVectors(this.shadowLightFwd, this.shadowLightRight).normalize();
+
+    const texelWorld = 176 / 1024;
+    const rx = Math.round(this.shadowCenter.dot(this.shadowLightRight) / texelWorld) * texelWorld;
+    const uy = Math.round(this.shadowCenter.dot(this.shadowLightUp) / texelWorld) * texelWorld;
+    const fz = this.shadowCenter.dot(this.shadowLightFwd);
+
+    this.shadowCenter
+      .set(0, 0, 0)
+      .addScaledVector(this.shadowLightRight, rx)
+      .addScaledVector(this.shadowLightUp, uy)
+      .addScaledVector(this.shadowLightFwd, fz);
+
+    this.shadowCamera.position.copy(this.shadowCenter).addScaledVector(this.shadowLightFwd, 240);
+    this.shadowCamera.lookAt(this.shadowCenter);
+    this.shadowCamera.updateMatrixWorld();
+    this.shadowCamera.updateProjectionMatrix();
+
+    BIOME_ENV_UNIFORMS.uShadowMatrix.value.multiplyMatrices(
+      this.shadowCamera.projectionMatrix,
+      this.shadowCamera.matrixWorldInverse,
+    );
+
+    // Hide non-solid / decal / additive / viewmodel objects during depth pass
+    const savedSky = this.skyMesh.visible;
+    const savedVm = this.viewmodel.root.visible;
+    const savedRabbitAura = this.rabbitAuraMesh.visible;
+    const savedGhost = this.ghostRig.visible;
+    this.skyMesh.visible = false;
+    this.viewmodel.root.visible = false;
+    this.rabbitAuraMesh.visible = false;
+    this.ghostRig.visible = false;
+    this.vfx.setShadowPassHidden(true);
+
+    const savedNonCasters: boolean[] = [];
+    for (let i = 0; i < this.worldProps.nonCasters.length; i++) {
+      const obj = this.worldProps.nonCasters[i];
+      savedNonCasters.push(obj.visible);
+      obj.visible = false;
+    }
+
+    const savedPlayerShadows: boolean[] = [];
+    const savedPlayerShields: boolean[] = [];
+    const savedPlayerJets: boolean[] = [];
+    const savedPlayerDj: boolean[] = [];
+    const playerList = Array.from(this.playerRigs.values());
+    for (let i = 0; i < playerList.length; i++) {
+      const rig = playerList[i];
+      savedPlayerShadows.push(rig.contactShadow.visible);
+      savedPlayerShields.push(rig.shieldShell.visible);
+      savedPlayerJets.push(rig.jetFlame.visible);
+      savedPlayerDj.push(rig.downjetFlame.visible);
+      rig.contactShadow.visible = false;
+      rig.shieldShell.visible = false;
+      rig.jetFlame.visible = false;
+      rig.downjetFlame.visible = false;
+    }
+
+    const savedVehShadows: boolean[] = [];
+    const savedVehThrust: boolean[] = [];
+    const vehList = Array.from(this.vehicleMeshes.values());
+    for (let i = 0; i < vehList.length; i++) {
+      savedVehShadows.push(vehList[i].contactShadow.visible);
+      savedVehThrust.push(vehList[i].thrusterGlow.visible);
+      vehList[i].contactShadow.visible = false;
+      vehList[i].thrusterGlow.visible = false;
+    }
+
+    const savedFlags: boolean[] = [this.flagMeshes[0].visible, this.flagMeshes[1].visible];
+    const savedRabbitFlag = this.rabbitFlagMesh.visible;
+    this.flagMeshes[0].visible = false;
+    this.flagMeshes[1].visible = false;
+    this.rabbitFlagMesh.visible = false;
+
+    const prevOverride = this.scene.overrideMaterial;
+    const prevAutoClear = this.renderer.autoClear;
+    this.scene.overrideMaterial = this.shadowDepthMat;
+    this.renderer.autoClear = true;
+    this.renderer.setRenderTarget(this.shadowTarget);
+    this.renderer.clear();
+    this.renderer.render(this.scene, this.shadowCamera);
+    this.scene.overrideMaterial = prevOverride;
+    this.renderer.autoClear = prevAutoClear;
+
+    // Restore visibility cleanly
+    this.skyMesh.visible = savedSky;
+    this.viewmodel.root.visible = savedVm;
+    this.rabbitAuraMesh.visible = savedRabbitAura;
+    this.ghostRig.visible = savedGhost;
+    this.vfx.setShadowPassHidden(false);
+    for (let i = 0; i < this.worldProps.nonCasters.length; i++) {
+      this.worldProps.nonCasters[i].visible = savedNonCasters[i];
+    }
+    for (let i = 0; i < playerList.length; i++) {
+      const rig = playerList[i];
+      rig.contactShadow.visible = savedPlayerShadows[i];
+      rig.shieldShell.visible = savedPlayerShields[i];
+      rig.jetFlame.visible = savedPlayerJets[i];
+      rig.downjetFlame.visible = savedPlayerDj[i];
+    }
+    for (let i = 0; i < vehList.length; i++) {
+      vehList[i].contactShadow.visible = savedVehShadows[i];
+      vehList[i].thrusterGlow.visible = savedVehThrust[i];
+    }
+    this.flagMeshes[0].visible = savedFlags[0];
+    this.flagMeshes[1].visible = savedFlags[1];
+    this.rabbitFlagMesh.visible = savedRabbitFlag;
+
+    BIOME_ENV_UNIFORMS.uShadowMap.value = this.shadowTarget.texture;
+    BIOME_ENV_UNIFORMS.uShadowEnabled.value = 1.0;
   }
 
   private runBloomAndComposite(speedKmh: number, downjetting: boolean): void {
@@ -730,7 +912,12 @@ export class BlueplateRenderer {
     this.renderer.autoClear = prevAutoClear;
   }
 
-  render(world: GameWorld, dt: number, smoothOffset?: { x: number; y: number; z: number }): void {
+  render(
+    world: GameWorld,
+    dt: number,
+    smoothOffset?: { x: number; y: number; z: number },
+    zoomLevel: 1 | 2 | 4 = 1,
+  ): void {
     if (this.contextLost) return;
     this.elapsedSec += dt;
     this.skyMat.uniforms.uTime.value = this.elapsedSec;
@@ -749,22 +936,47 @@ export class BlueplateRenderer {
     const speedKmh = len3(human.vel.x, human.vel.y, human.vel.z) * MS_TO_KMH;
     this.downjetTint += ((human.downjetting ? 1 : 0) - this.downjetTint) * Math.min(1, dt * 8);
 
-    // 1. Speed-reactive FOV (respects prefers-reduced-motion)
-    const targetFov = this.reducedMotion ? 92 : 90 + clamp((speedKmh - 55) / 12.5, 0, 20);
-    this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 8);
+    // Physical landing compression spring + trauma shake decay
+    if (!this.wasHumanGrounded && human.grounded && this.prevHumanVelY < -7.5) {
+      const impact = clamp((-this.prevHumanVelY - 7.5) / 36, 0.15, 1.0);
+      this.camLandingDipVel -= impact * 2.4;
+      this.camTrauma = Math.min(1, this.camTrauma + impact * 0.14);
+    }
+    this.wasHumanGrounded = human.grounded;
+    this.prevHumanVelY = human.vel.y;
+
+    const springK = 140;
+    const damp = 18;
+    this.camLandingDipVel += (-springK * this.camLandingDip - damp * this.camLandingDipVel) * dt;
+    this.camLandingDip = clamp(this.camLandingDip + this.camLandingDipVel * dt, -0.24, 0.04);
+    this.camTrauma = Math.max(0, this.camTrauma - dt * 1.65);
+
+    // 1. Speed-reactive FOV & 2x/4x optical zoom (respects prefers-reduced-motion)
+    const baseFov = this.reducedMotion ? 92 : 90 + clamp((speedKmh - 55) / 12.5, 0, 20);
+    const activeZoom: 1 | 2 | 4 =
+      this.thirdPerson || !human.alive || human.vehicleId != null ? 1 : zoomLevel;
+    const targetFov = activeZoom === 4 ? 24 : activeZoom === 2 ? 46 : baseFov;
+    const fovRate = activeZoom > 1 ? 16 : 8;
+    this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * fovRate);
     if (Math.abs(this.camera.fov - this.currentFov) > 0.05) {
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();
     }
 
     // 2. Camera positioning: Vehicle Chase Flight Cam OR 3rd-Person OR 1st-Person Ski-Carve Cam!
+    const dipY = this.reducedMotion ? 0 : this.camLandingDip;
     const eyeX = human.pos.x + (smoothOffset?.x ?? 0);
-    const eyeY = human.pos.y + armor.eyeHeight + (smoothOffset?.y ?? 0);
+    const eyeY = human.pos.y + armor.eyeHeight + (smoothOffset?.y ?? 0) + dipY;
     const eyeZ = human.pos.z + (smoothOffset?.z ?? 0);
     const drivenVehicle =
       human.vehicleId != null
         ? world.vehicles.find((vh) => vh.id === human.vehicleId && vh.alive)
         : undefined;
+
+    const shakeMag = this.reducedMotion ? 0 : this.camTrauma * this.camTrauma * 0.018;
+    const shakePitch = shakeMag * Math.sin(this.elapsedSec * 51.3);
+    const shakeYaw = shakeMag * Math.cos(this.elapsedSec * 43.7);
+    const shakeRoll = shakeMag * 0.65 * Math.sin(this.elapsedSec * 61.1);
 
     if (drivenVehicle) {
       const look = forwardFromYawPitch(drivenVehicle.yaw, drivenVehicle.pitch);
@@ -800,19 +1012,25 @@ export class BlueplateRenderer {
 
       this.camera.position.set(eyeX, eyeY, eyeZ);
       this.camera.rotation.order = 'YXZ';
-      this.camera.rotation.y = human.yaw;
-      this.camera.rotation.x = human.pitch;
-      this.camera.rotation.z = this.cameraRoll;
+      this.camera.rotation.y = human.yaw + shakeYaw;
+      this.camera.rotation.x = human.pitch + shakePitch;
+      this.camera.rotation.z = this.cameraRoll + shakeRoll;
 
-      // Animate sculpted first-person weapon viewmodel
-      this.viewmodel.root.visible = true;
+      // Animate distinct sculpted first-person weapon viewmodel (hidden cleanly at 4x optical zoom!)
+      this.viewmodel.root.visible = activeZoom < 4;
       const activeId = human.weapons[human.activeSlot];
+      if (activeId !== this.lastWeaponId) {
+        if (this.lastWeaponId !== null) this.vmSwapAnim = 1.0;
+        this.lastWeaponId = activeId;
+      }
+      this.vmSwapAnim = Math.max(0, this.vmSwapAnim - dt * 4.6);
+
       const activeSpec = WEAPONS[activeId];
       syncViewmodelWeaponStyle(
         this.viewmodel,
         activeId,
         activeSpec.colorHex,
-        human.fireCooldown > 0.14 && activeSpec.discShape,
+        human.fireCooldown > 0.08 && activeSpec.discShape,
         activeSpec.fireIntervalSec > 0
           ? clamp(human.fireCooldown / activeSpec.fireIntervalSec, 0, 1)
           : 0,
@@ -826,7 +1044,7 @@ export class BlueplateRenderer {
 
       this.vmRecoil = Math.max(0, this.vmRecoil - dt * 5.6);
       this.muzzleFlashTimer = Math.max(0, this.muzzleFlashTimer - dt);
-      this.viewmodel.muzzleFlash.visible = this.muzzleFlashTimer > 0;
+      this.viewmodel.muzzleFlash.visible = this.muzzleFlashTimer > 0 && activeZoom < 4;
       if (this.muzzleFlashTimer > 0) {
         const s = 0.7 + (this.muzzleFlashTimer / 0.065) * 0.9;
         this.viewmodel.muzzleFlash.scale.setScalar(s);
@@ -839,19 +1057,20 @@ export class BlueplateRenderer {
       const bob = human.grounded && !human.skiing ? Math.sin(world.timeSec * 10) * 0.011 : 0;
       const swayX = clamp(-latSpeed * 0.0012, -0.032, 0.032);
       const swayY = clamp(-human.vel.y * 0.0014, -0.028, 0.028);
+      const zoomShift = activeZoom === 2 ? -0.1 : 0;
       this.viewmodel.root.position.set(
-        0.38 + swayX,
-        -0.18 + bob + swayY,
+        0.38 + swayX + zoomShift,
+        -0.18 + bob + swayY - this.vmSwapAnim * 0.14 + dipY * 0.25,
         -0.46 + this.vmRecoil * 0.06,
       );
       this.viewmodel.root.rotation.set(
-        0.05 + this.vmRecoil * 0.11,
+        0.05 + this.vmRecoil * 0.11 - this.vmSwapAnim * 0.32,
         0.14,
         -0.12 - this.cameraRoll * 0.5,
       );
     }
 
-    // 3. Sync Sculpted Exo-Suit Player Rigs & Natural Ground Contact Shadows
+    // 3. Sync Articulated Exo-Suit Player Rigs & Natural Ground Contact Shadows
     const activePlayerIds = new Set<number>();
     for (const p of world.players) {
       activePlayerIds.add(p.id);
@@ -875,13 +1094,7 @@ export class BlueplateRenderer {
         rig.shieldShell.visible = p.shieldActive;
         rig.skiGlowL.visible = p.skiing;
         rig.skiGlowR.visible = p.skiing;
-
-        if (p.jetting) {
-          rig.jetFlame.scale.y = 0.8 + Math.sin(world.timeSec * 48 + p.id) * 0.25;
-        }
-        if (p.downjetting) {
-          rig.downjetFlame.scale.y = 0.85 + Math.cos(world.timeSec * 52 + p.id) * 0.25;
-        }
+        animatePlayerRig(rig, p, dt, world.timeSec);
 
         // Ground contact shadow snapped flush to slope normal directly beneath the player
         const gY = world.map.heightAt(p.pos.x, p.pos.z);
@@ -1095,11 +1308,12 @@ export class BlueplateRenderer {
     }
     this.vfx.update(dt, this.camera.position);
 
-    // 8. Render 3D scene -> MSAA target -> 3-pass Kawase Bloom + ACES + Speedlines!
+    // 8. Directional shadow depth pass -> MSAA scene pass -> 3-pass Kawase Bloom + ACES + Speedlines!
     if (this.fallbackWebglMode) {
       this.renderer.setRenderTarget(null);
       this.renderer.render(this.scene, this.camera);
     } else {
+      this.renderShadowPass();
       this.renderer.setRenderTarget(this.sceneTarget);
       this.renderer.render(this.scene, this.camera);
       this.runBloomAndComposite(speedKmh, human.downjetting);

@@ -166,6 +166,66 @@ function closestPointOnSegment(a: Vec3, b: Vec3, p: Vec3): Vec3 {
   return { x: a.x + abx * t, y: a.y + aby * t, z: a.z + abz * t };
 }
 
+/**
+ * Exact segment-to-segment closest points (Ericson, Real-Time Collision Detection §5.1.9)
+ * for accurate vertical capsule exo-suit hitboxes (helmet to ski boots!).
+ */
+function closestPointsOnSegments(
+  p1: Vec3,
+  q1: Vec3,
+  p2: Vec3,
+  q2: Vec3,
+): { c1: Vec3; c2: Vec3; distSq: number } {
+  const EPS = 1e-8;
+  const d1x = q1.x - p1.x;
+  const d1y = q1.y - p1.y;
+  const d1z = q1.z - p1.z;
+  const d2x = q2.x - p2.x;
+  const d2y = q2.y - p2.y;
+  const d2z = q2.z - p2.z;
+  const rx = p1.x - p2.x;
+  const ry = p1.y - p2.y;
+  const rz = p1.z - p2.z;
+  const a = d1x * d1x + d1y * d1y + d1z * d1z;
+  const e = d2x * d2x + d2y * d2y + d2z * d2z;
+  const f = d2x * rx + d2y * ry + d2z * rz;
+
+  let s = 0;
+  let t = 0;
+  if (a <= EPS && e <= EPS) {
+    s = 0;
+    t = 0;
+  } else if (a <= EPS) {
+    s = 0;
+    t = clamp(f / e, 0, 1);
+  } else {
+    const c = d1x * rx + d1y * ry + d1z * rz;
+    if (e <= EPS) {
+      t = 0;
+      s = clamp(-c / a, 0, 1);
+    } else {
+      const b = d1x * d2x + d1y * d2y + d1z * d2z;
+      const denom = a * e - b * b;
+      s = denom !== 0 ? clamp((b * f - c * e) / denom, 0, 1) : 0;
+      t = (b * s + f) / e;
+      if (t < 0) {
+        t = 0;
+        s = clamp(-c / a, 0, 1);
+      } else if (t > 1) {
+        t = 1;
+        s = clamp((b - c) / a, 0, 1);
+      }
+    }
+  }
+
+  const c1: Vec3 = { x: p1.x + d1x * s, y: p1.y + d1y * s, z: p1.z + d1z * s };
+  const c2: Vec3 = { x: p2.x + d2x * t, y: p2.y + d2y * t, z: p2.z + d2z * t };
+  const dx = c1.x - c2.x;
+  const dy = c1.y - c2.y;
+  const dz = c1.z - c2.z;
+  return { c1, c2, distSq: dx * dx + dy * dy + dz * dz };
+}
+
 function applyDamageToPlayer(
   victim: PlayerState,
   rawDamage: number,
@@ -469,12 +529,21 @@ export function stepProjectiles(dt: number, ctx: CombatContext): void {
       if (!ctx.freeForAll && p.id !== proj.ownerId && p.team === proj.ownerTeam) continue;
 
       const armor = ARMOR_CLASSES[p.armorClass];
-      const center: Vec3 = { x: p.pos.x, y: p.pos.y + armor.height * 0.5, z: p.pos.z };
-      const cp = closestPointOnSegment(proj.prevPos, proj.pos, center);
-      const hitRadius = armor.radius + (proj.discShape ? 0.55 : 0.35);
-      if (dist3(cp, center) <= hitRadius) {
+      const capBottom: Vec3 = {
+        x: p.pos.x,
+        y: p.pos.y + Math.min(armor.radius, armor.height * 0.45),
+        z: p.pos.z,
+      };
+      const capTop: Vec3 = {
+        x: p.pos.x,
+        y: p.pos.y + Math.max(armor.height - armor.radius, armor.height * 0.55),
+        z: p.pos.z,
+      };
+      const { c1, distSq } = closestPointsOnSegments(proj.prevPos, proj.pos, capBottom, capTop);
+      const hitRadius = armor.radius + (proj.discShape ? 0.52 : 0.34);
+      if (distSq <= hitRadius * hitRadius) {
         directPlayer = p;
-        directImpactPos = cp;
+        directImpactPos = c1;
         break;
       }
     }

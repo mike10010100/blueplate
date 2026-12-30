@@ -114,6 +114,7 @@ export class VfxEngine {
   private readonly explosionCoreGeo = new THREE.SphereGeometry(1, 12, 10);
   private readonly explosionDomeGeo = new THREE.SphereGeometry(1, 20, 14);
   private readonly explosionRingGeo = new THREE.RingGeometry(0.84, 1.0, 32);
+  private readonly warmupDome: THREE.Mesh;
   private jetTrails = new Map<number, JetTrailBuffer>();
   private projTrails = new Map<number, JetTrailBuffer>();
   private elapsedSec = 0;
@@ -182,11 +183,34 @@ export class VfxEngine {
     scene.add(this.snowPoints);
 
     // Pre-warm Fresnel shockwave shader program at boot to prevent first-explosion WebGL compile stutter!
-    const warmupDome = new THREE.Mesh(this.explosionDomeGeo, createShockwaveDomeMaterial(0x4df0ff));
-    warmupDome.scale.setScalar(0.0001);
-    warmupDome.position.set(0, -5000, 0);
-    warmupDome.frustumCulled = false;
-    scene.add(warmupDome);
+    this.warmupDome = new THREE.Mesh(this.explosionDomeGeo, createShockwaveDomeMaterial(0x4df0ff));
+    this.warmupDome.scale.setScalar(0.0001);
+    this.warmupDome.position.set(0, -5000, 0);
+    this.warmupDome.frustumCulled = false;
+    scene.add(this.warmupDome);
+  }
+
+  /**
+   * Toggle visibility of all additive particles, trails, wind flecks, and explosions
+   * during the directional shadow depth pass so non-solid VFX never cast shadows.
+   */
+  setShadowPassHidden(hidden: boolean): void {
+    const vis = !hidden;
+    this.particlePoints.visible = vis;
+    this.snowPoints.visible = vis;
+    this.warmupDome.visible = vis;
+    for (let i = 0; i < this.explosions.length; i++) {
+      const ex = this.explosions[i];
+      ex.core.visible = vis;
+      ex.dome.visible = vis;
+      ex.ring.visible = vis;
+    }
+    for (const tb of this.jetTrails.values()) {
+      tb.line.visible = hidden ? false : tb.points.length >= 2;
+    }
+    for (const tb of this.projTrails.values()) {
+      tb.line.visible = hidden ? false : tb.points.length >= 2;
+    }
   }
 
   private spawnParticle(p: Particle): void {

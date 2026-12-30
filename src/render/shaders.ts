@@ -15,8 +15,72 @@ export const BIOME_ENV_UNIFORMS = {
   uFogColor: { value: ALPINE_FOG_COLOR.clone() },
   uFogDensity: { value: ALPINE_FOG_DENSITY },
   uSkyHorizon: { value: new THREE.Color(0xaddbf9) },
+  uSkyZenith: { value: new THREE.Color(0x0d2961) },
   uGroundTint: { value: new THREE.Color(0x284066) },
+  uShadowMap: { value: null as THREE.Texture | null },
+  uShadowMatrix: { value: new THREE.Matrix4() },
+  uShadowEnabled: { value: 0.0 },
 };
+
+const SHADOW_SAMPLING_GLSL = /* glsl */ `
+  uniform sampler2D uShadowMap;
+  uniform mat4 uShadowMatrix;
+  uniform float uShadowEnabled;
+
+  float unpackRGBADepthExact(vec4 v) {
+    const vec4 unpackFactors4 = vec4(
+      255.0 / 256.0,
+      255.0 / 65536.0,
+      255.0 / 16777216.0,
+      1.0 / 16777216.0
+    );
+    return dot(v, unpackFactors4);
+  }
+
+  float computeDirectionalShadow(vec3 worldPos, vec3 N, vec3 L) {
+    if (uShadowEnabled < 0.5) return 1.0;
+    vec4 sc = uShadowMatrix * vec4(worldPos + N * 0.25, 1.0);
+    if (sc.w <= 0.0) return 1.0;
+    vec3 ndc = sc.xyz / sc.w;
+    if (abs(ndc.x) > 0.99 || abs(ndc.y) > 0.99 || ndc.z > 0.999 || ndc.z < -1.0) {
+      return 1.0;
+    }
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    float receiverDepth = ndc.z * 0.5 + 0.5;
+    float ndotl = max(dot(N, L), 0.0);
+    float bias = 0.0011 + (1.0 - ndotl) * 0.0022;
+    float res = 1024.0;
+    float texel = 1.0 / res;
+    float cmpDepth = receiverDepth - bias;
+
+    // C0-continuous 3x3 tent PCF filter (zero blocky NearestFilter staircases on RGBADepthPacking!)
+    vec2 tp = uv * res;
+    vec2 i0 = floor(tp);
+    vec2 f = fract(tp);
+    vec2 base = (i0 + 0.5) * texel;
+
+    float wx0 = (1.0 - f.x) * 0.5;
+    float wx1 = 0.5;
+    float wx2 = f.x * 0.5;
+    float wy0 = (1.0 - f.y) * 0.5;
+    float wy1 = 0.5;
+    float wy2 = f.y * 0.5;
+
+    float lit = 0.0;
+    lit += step(cmpDepth, unpackRGBADepthExact(texture2D(uShadowMap, base + vec2(-texel, -texel)))) * (wx0 * wy0);
+    lit += step(cmpDepth, unpackRGBADepthExact(texture2D(uShadowMap, base + vec2(0.0,   -texel)))) * (wx1 * wy0);
+    lit += step(cmpDepth, unpackRGBADepthExact(texture2D(uShadowMap, base + vec2(texel, -texel)))) * (wx2 * wy0);
+    lit += step(cmpDepth, unpackRGBADepthExact(texture2D(uShadowMap, base + vec2(-texel, 0.0)))) * (wx0 * wy1);
+    lit += step(cmpDepth, unpackRGBADepthExact(texture2D(uShadowMap, base))) * (wx1 * wy1);
+    lit += step(cmpDepth, unpackRGBADepthExact(texture2D(uShadowMap, base + vec2(texel,  0.0)))) * (wx2 * wy1);
+    lit += step(cmpDepth, unpackRGBADepthExact(texture2D(uShadowMap, base + vec2(-texel, texel)))) * (wx0 * wy2);
+    lit += step(cmpDepth, unpackRGBADepthExact(texture2D(uShadowMap, base + vec2(0.0,   texel)))) * (wx1 * wy2);
+    lit += step(cmpDepth, unpackRGBADepthExact(texture2D(uShadowMap, base + vec2(texel,  texel)))) * (wx2 * wy2);
+
+    float edgeFade = smoothstep(0.76, 0.98, max(abs(ndc.x), abs(ndc.y)));
+    return mix(lit, 1.0, edgeFade);
+  }
+`;
 
 export function setActiveBiomeUniforms(theme: MapBiomeTheme): void {
   BIOME_ENV_UNIFORMS.uSunDir.value
@@ -25,6 +89,7 @@ export function setActiveBiomeUniforms(theme: MapBiomeTheme): void {
   BIOME_ENV_UNIFORMS.uFogColor.value.setHex(theme.fogHex);
   BIOME_ENV_UNIFORMS.uFogDensity.value = theme.fogDensity;
   BIOME_ENV_UNIFORMS.uSkyHorizon.value.setHex(theme.skyHorizonHex);
+  BIOME_ENV_UNIFORMS.uSkyZenith.value.setHex(theme.skyZenithHex);
   BIOME_ENV_UNIFORMS.uGroundTint.value.setHex(theme.rockDarkHex);
 }
 
@@ -52,6 +117,9 @@ export function createAlpineTerrainMaterial(theme?: MapBiomeTheme): THREE.Shader
       uContourCol: { value: new THREE.Color(theme?.contourHex ?? 0x14adf5) },
       uGridCol: { value: new THREE.Color(theme?.gridHex ?? 0x3db8f0) },
       uTime: { value: 0 },
+      uShadowMap: BIOME_ENV_UNIFORMS.uShadowMap,
+      uShadowMatrix: BIOME_ENV_UNIFORMS.uShadowMatrix,
+      uShadowEnabled: BIOME_ENV_UNIFORMS.uShadowEnabled,
     },
     vertexShader: /* glsl */ `
       varying vec3 vWorldPos;
@@ -78,6 +146,8 @@ export function createAlpineTerrainMaterial(theme?: MapBiomeTheme): THREE.Shader
 
       varying vec3 vWorldPos;
       varying vec3 vNormal;
+
+      ${SHADOW_SAMPLING_GLSL}
 
       float hash21(vec2 p) {
         p = fract(p * vec2(123.34, 456.21));
@@ -178,11 +248,12 @@ export function createAlpineTerrainMaterial(theme?: MapBiomeTheme): THREE.Shader
         baseCol = mix(baseCol, mix(uContourCol, vec3(1.0), 0.3), cMajor * 0.32 * skiable);
         baseCol = mix(baseCol, uGridCol, gridLine * 0.14 * gridFade * skiable);
 
-        // Crisp sunlit relief + rich cool shaded slopes + valley ambient occlusion
+        // Crisp sunlit relief + real-time cast shadow + rich cool shaded slopes + valley AO
         vec3 L = normalize(uSunDir);
         vec3 V = normalize(cameraPosition - vWorldPos);
         float ndotl = dot(N, L);
-        float sunDirect = smoothstep(-0.14, 0.58, ndotl);
+        float shadow = computeDirectionalShadow(vWorldPos, smoothN, L);
+        float sunDirect = smoothstep(-0.14, 0.58, ndotl) * mix(0.45, 1.0, shadow);
         float valleyAO = mix(0.80, 1.05, smoothstep(4.0, 48.0, h));
 
         vec3 shadowTint = mix(uRockDark * 0.85, uFogColor * 0.62, 0.52);
@@ -192,8 +263,8 @@ export function createAlpineTerrainMaterial(theme?: MapBiomeTheme): THREE.Shader
         // Glossy specular ski-sheen on sunlit snow/sand bowls + sparkling crystalline micro-glint
         vec3 H = normalize(L + V);
         float specPow = mix(54.0, 16.0, rockMask);
-        float spec = pow(max(dot(N, H), 0.0), specPow) * mix(0.38, 0.12, rockMask) * smoothstep(0.0, 0.28, ndotl);
-        float sparkle = pow(fineGrain * microGrain, 7.0) * pow(max(dot(N, H), 0.0), 10.0) * (1.0 - rockMask) * detailFade * 0.72;
+        float spec = pow(max(dot(N, H), 0.0), specPow) * mix(0.38, 0.12, rockMask) * smoothstep(0.0, 0.28, ndotl) * shadow;
+        float sparkle = pow(fineGrain * microGrain, 7.0) * pow(max(dot(N, H), 0.0), 10.0) * (1.0 - rockMask) * detailFade * 0.72 * shadow;
         float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.4) * 0.14;
 
         vec3 lit = baseCol * direct + vec3(0.98, 0.98, 1.0) * (spec + sparkle) + uFogColor * fresnel;
@@ -235,7 +306,11 @@ export function createFacetAlloyMaterial(opts: {
       uFogColor: BIOME_ENV_UNIFORMS.uFogColor,
       uFogDensity: BIOME_ENV_UNIFORMS.uFogDensity,
       uSkyHorizon: BIOME_ENV_UNIFORMS.uSkyHorizon,
+      uSkyZenith: BIOME_ENV_UNIFORMS.uSkyZenith,
       uGroundTint: BIOME_ENV_UNIFORMS.uGroundTint,
+      uShadowMap: BIOME_ENV_UNIFORMS.uShadowMap,
+      uShadowMatrix: BIOME_ENV_UNIFORMS.uShadowMatrix,
+      uShadowEnabled: BIOME_ENV_UNIFORMS.uShadowEnabled,
       uColor: { value: new THREE.Color(opts.color) },
       uEmissive: { value: new THREE.Color(opts.emissive ?? 0x000000) },
       uRimColor: { value: new THREE.Color(opts.rimColor ?? 0x72cfff) },
@@ -274,6 +349,7 @@ export function createFacetAlloyMaterial(opts: {
       uniform vec3 uFogColor;
       uniform float uFogDensity;
       uniform vec3 uSkyHorizon;
+      uniform vec3 uSkyZenith;
       uniform vec3 uGroundTint;
       uniform vec3 uColor;
       uniform vec3 uEmissive;
@@ -288,6 +364,8 @@ export function createFacetAlloyMaterial(opts: {
       varying vec3 vWorldPos;
       varying vec3 vLocalPos;
       varying vec3 vColor;
+
+      ${SHADOW_SAMPLING_GLSL}
 
       void main() {
         vec3 N = normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos)));
@@ -314,26 +392,32 @@ export function createFacetAlloyMaterial(opts: {
         }
 
         float ndotl = dot(N, L);
-        float wrap = smoothstep(-0.18, 0.64, ndotl);
+        float shadow = uFogScale < 0.01 ? 1.0 : computeDirectionalShadow(vWorldPos, N, L);
+        float wrap = smoothstep(-0.18, 0.64, ndotl) * mix(0.48, 1.0, shadow);
         vec3 shadowCol = mix(uGroundTint * 0.72, uSkyHorizon * 0.42, 0.48);
         vec3 direct = mix(shadowCol, vec3(1.24, 1.18, 1.08), wrap);
 
-        // Sky-to-ground hemisphere ambient bounce + synthetic IBL sky reflection!
+        // Sky-to-ground hemisphere ambient bounce + analytical 3-band Sky IBL reflection!
         float hemi = N.y * 0.5 + 0.5;
-        vec3 ambient = mix(uGroundTint * 0.68, uSkyHorizon * 0.96, hemi) * 0.42;
+        vec3 ambient = mix(uGroundTint * 0.68, mix(uSkyHorizon, uSkyZenith, 0.25) * 0.96, hemi) * 0.42;
 
         vec3 R = reflect(-V, N);
-        vec3 envRefl = mix(uGroundTint * 0.55, uSkyHorizon * 1.15, clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
+        vec3 skyBand = mix(uSkyHorizon, uSkyZenith, smoothstep(0.0, 0.48, max(R.y, 0.0)));
+        float horizonGlow = exp(-abs(R.y) * 5.0);
+        vec3 envRefl = mix(uGroundTint * 0.55, skyBand, smoothstep(-0.15, 0.12, R.y));
+        envRefl = mix(envRefl, uSkyHorizon * 1.24, horizonGlow * 0.42);
+        float sunRefl = pow(max(dot(R, L), 0.0), mix(18.0, 96.0, uMetallic)) * uMetallic * 0.65 * shadow;
+        envRefl += vec3(1.0, 0.95, 0.85) * sunRefl;
 
         vec3 H = normalize(L + V);
-        float spec = pow(max(dot(N, H), 0.0), uShine) * uSpec * smoothstep(-0.06, 0.24, ndotl);
+        float spec = pow(max(dot(N, H), 0.0), uShine) * uSpec * smoothstep(-0.06, 0.24, ndotl) * shadow;
         vec3 specCol = mix(vec3(1.0, 0.97, 0.92), albedo * 1.45, uMetallic);
 
         float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.4);
         vec3 rim = uRimColor * fresnel * uRim;
 
         vec3 col = albedo * (direct * 0.84 + ambient)
-          + envRefl * (0.08 + uMetallic * 0.22) * (0.35 + 0.65 * fresnel)
+          + envRefl * (0.09 + uMetallic * 0.24) * (0.35 + 0.65 * fresnel)
           + specCol * spec
           + rim
           + uEmissive;
