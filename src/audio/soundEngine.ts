@@ -727,6 +727,54 @@ export class SoundEngine {
     osc.stop(t + 0.21);
   }
 
+  playPickup(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const notes = [659.25, 987.77, 1318.51];
+    for (let i = 0; i < notes.length; i++) {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      const st = t + i * 0.04;
+      osc.frequency.setValueAtTime(notes[i], st);
+      gain.gain.setValueAtTime(0.2, st);
+      gain.gain.exponentialRampToValueAtTime(0.001, st + 0.16);
+      osc.connect(gain).connect(this.masterGain);
+      osc.start(st);
+      osc.stop(st + 0.18);
+    }
+  }
+
+  playRegenStart(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(340, t);
+    osc.frequency.exponentialRampToValueAtTime(680, t + 0.24);
+    gain.gain.setValueAtTime(0.08, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+    osc.connect(gain).connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.3);
+  }
+
+  playRadioChirp(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1180, t);
+    osc.frequency.setValueAtTime(1560, t + 0.03);
+    gain.gain.setValueAtTime(0.085, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+    osc.connect(gain).connect(this.masterGain);
+    osc.start(t);
+    osc.stop(t + 0.09);
+  }
+
   playVgsCallout(text: string, pitch = 1.0): void {
     // Crisp futuristic radio chirp first
     if (this.ctx && this.masterGain && !this.muted) {

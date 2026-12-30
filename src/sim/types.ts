@@ -24,7 +24,7 @@ export type BiomeKind = 'alpine' | 'canyon' | 'ocean' | 'highlands' | 'volcanic'
 export type BaseObjectKind = 'generator' | 'turret' | 'sensor' | 'inventory' | 'vpad';
 export type VehicleKind = 'grav_cycle' | 'shrike' | 'beowulf';
 export type BotDifficulty = 'rookie' | 'veteran' | 'shazbot';
-export type BotRole = 'capper' | 'chaser' | 'duelist' | 'hof';
+export type BotRole = 'capper' | 'chaser' | 'duelist' | 'hof' | 'raider' | 'tech';
 
 export interface PlayerInput {
   moveForward: number; // -1..1
@@ -114,6 +114,8 @@ export interface WeaponSpec {
   colorHex: number;
   discShape: boolean;
   midairAccolade: 'BLUE PLATE SPECIAL' | 'AIR MAIL' | 'MORTAR MIDAIR' | null;
+  magSize?: number;
+  reloadSec?: number;
 }
 
 export interface GrenadeSpec {
@@ -165,6 +167,8 @@ export interface PlayerState {
   thrustCooldown: number;
   fireCooldown: number;
   grenadeCooldown: number;
+  ammoInMag: [number, number];
+  reloadTimer: number;
   alive: boolean;
   respawnTimer: number;
   carryingFlagTeam: TeamId | null;
@@ -172,18 +176,25 @@ export interface PlayerState {
   lastResupplySec?: number;
   kills: number;
   deaths: number;
+  killStreak: number;
   bluePlates: number;
   flagCaps: number;
+  flagReturns: number;
+  fastestGrabKmh: number;
   score: number;
   topSpeedKmh: number;
   lastTerrainNormal: Vec3;
   lastDamagedBy: number | null;
   lastDamagedAtSec: number;
+  lastKilledBy: number | null;
+  lastKilledWeapon: string | null;
+  lastKilledAtSec: number;
   botRouteIdx: number;
   botWaypointIdx: number;
   botTargetId: number | null;
   botStrafeDir: number;
   botDecisionTimer: number;
+  botBoostTimer: number;
 }
 
 export interface ProjectileState {
@@ -210,6 +221,8 @@ export interface ProjectileState {
   colorHex: number;
   discShape: boolean;
   midairAccolade: 'BLUE PLATE SPECIAL' | 'AIR MAIL' | 'MORTAR MIDAIR' | null;
+  magSize?: number;
+  reloadSec?: number;
 }
 
 export interface FlagState {
@@ -222,6 +235,17 @@ export interface FlagState {
   returnTimer: number;
   pickupLockTimer: number;
   pickupLockPlayerId: number | null;
+  lastThrownById?: number | null;
+  lastThrownTeam?: TeamId | null;
+  lastThrownAtSec?: number;
+}
+
+export interface PickupNugget {
+  id: number;
+  pos: Vec3;
+  vel: Vec3;
+  age: number;
+  maxAge: number;
 }
 
 export interface TargetDrone {
@@ -295,7 +319,8 @@ export interface SimEvent {
     | 'resupply'
     | 'vehicle_enter'
     | 'vehicle_exit'
-    | 'vehicle_destroyed';
+    | 'vehicle_destroyed'
+    | 'pickup';
   timeSec: number;
   pos?: Vec3;
   colorHex?: number;
@@ -308,6 +333,8 @@ export interface SimEvent {
   value?: number;
   isDirect?: boolean;
   isMidair?: boolean;
+  vgsCode?: string;
+  senderHandle?: string;
 }
 
 export interface StaticBox {
@@ -321,7 +348,8 @@ export interface StaticBox {
   colorHex: number;
   accentHex?: number;
   team?: TeamId;
-  kind: 'base' | 'tower' | 'arch' | 'spire' | 'stand';
+  kind: 'base' | 'tower' | 'arch' | 'spire' | 'stand' | 'ramp';
+  rampDir?: '+z' | '-z' | '+x' | '-x';
 }
 
 export interface MapBiomeTheme {

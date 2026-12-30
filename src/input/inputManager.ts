@@ -181,6 +181,18 @@ export class InputManager {
     return this.usingGamepad;
   }
 
+  isScoreboardHeld(): boolean {
+    if (this.menuOpen || this.suspendedForRemap) return false;
+    if (this.isKeyActionDown('scoreboard')) return true;
+    const pad = this.getPrimaryGamepad();
+    if (!pad) return false;
+    return isGamepadActionPressed(
+      pad,
+      this.bindings.gamepad.scoreboard,
+      this.bindings.gamepadDeadzone,
+    );
+  }
+
   getPrimaryGamepad(): Gamepad | null {
     if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function')
       return null;
@@ -504,7 +516,17 @@ export class InputManager {
         return;
       }
 
+      if (this.isKeyBound('scoreboard', e.code) && !this.menuOpen) {
+        e.preventDefault();
+        this.keys.add(e.code);
+        return;
+      }
+
       if (this.isKeyBound('menu', e.code)) {
+        if (e.code === 'Escape' && !this.menuOpen && this.callbacks.onVgsKey(e.code)) {
+          e.preventDefault();
+          return;
+        }
         e.preventDefault();
         this.callbacks.onToggleMenu();
         return;

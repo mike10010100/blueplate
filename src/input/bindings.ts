@@ -34,6 +34,7 @@ export type GameAction =
   | 'zoom'
   | 'throwFlag'
   | 'camera'
+  | 'scoreboard'
   | 'menu'
   | 'respawn'
   | 'vgsShazbot'
@@ -86,7 +87,12 @@ export const GAME_ACTIONS: ReadonlyArray<{
     desc: 'Instant [VGS] Shazbot! callout (D-Pad →)',
   },
   { id: 'vgsWoohoo', label: 'QUICK VGS: WOOHOO!', desc: 'Instant [VGW] Woohoo! callout (D-Pad ←)' },
-  { id: 'menu', label: 'LOADOUT / MENU', desc: 'Open or close menu (Options / Touchpad / Tab)' },
+  {
+    id: 'scoreboard',
+    label: 'LIVE SCOREBOARD',
+    desc: 'Hold to inspect K/D, Caps, Blue Plates & speed (Tab / Touchpad)',
+  },
+  { id: 'menu', label: 'LOADOUT / MENU', desc: 'Open or close menu (Options / M / B / Esc)' },
   { id: 'respawn', label: 'QUICK RESPAWN', desc: 'Reset to base spawn pad (Create / View / R)' },
 ];
 
@@ -158,7 +164,8 @@ export function createDefaultBindings(): ControlBindings {
       zoom: ['AltLeft'],
       throwFlag: ['KeyF'],
       camera: ['KeyX'],
-      menu: ['Tab', 'KeyB'],
+      scoreboard: ['Tab'],
+      menu: ['KeyM', 'KeyB', 'Escape'],
       respawn: ['KeyR'],
       vgsShazbot: [],
       vgsWoohoo: [],
@@ -181,10 +188,8 @@ export function createDefaultBindings(): ControlBindings {
       camera: [{ kind: 'button', index: 13 }], // D-Pad Down
       vgsWoohoo: [{ kind: 'button', index: 14 }], // D-Pad Left
       vgsShazbot: [{ kind: 'button', index: 15 }], // D-Pad Right
-      menu: [
-        { kind: 'button', index: 9 }, // Options / Menu
-        { kind: 'button', index: 17 }, // DualSense Touchpad Click
-      ],
+      scoreboard: [{ kind: 'button', index: 17 }], // DualSense Touchpad Click
+      menu: [{ kind: 'button', index: 9 }], // Options / Menu
       respawn: [{ kind: 'button', index: 8 }], // Create / View
     },
     gamepadDeadzone: 0.11,
@@ -261,6 +266,7 @@ export function loadControlBindings(): ControlBindings {
     const parsed = JSON.parse(raw) as Partial<ControlBindings>;
     const merged = createDefaultBindings();
     if (parsed.keyboard && typeof parsed.keyboard === 'object') {
+      const hadExplicitScoreboard = Array.isArray(parsed.keyboard.scoreboard);
       for (const act of GAME_ACTIONS) {
         const list = parsed.keyboard[act.id];
         if (Array.isArray(list)) {
@@ -269,9 +275,16 @@ export function loadControlBindings(): ControlBindings {
             .slice(0, 4);
         }
       }
+      // Migrate pre-scoreboard saved profiles so Tab opens live scoreboard and M/B/Esc open Menu
+      if (!hadExplicitScoreboard) {
+        merged.keyboard.menu = merged.keyboard.menu.filter((k) => k !== 'Tab');
+        if (!merged.keyboard.menu.includes('KeyM')) merged.keyboard.menu.push('KeyM');
+        if (!merged.keyboard.menu.includes('KeyB')) merged.keyboard.menu.push('KeyB');
+      }
     }
     if (parsed.gamepad && typeof parsed.gamepad === 'object') {
       const hadExplicitZoom = Array.isArray(parsed.gamepad.zoom);
+      const hadExplicitScoreboard = Array.isArray(parsed.gamepad.scoreboard);
       for (const act of GAME_ACTIONS) {
         const list = parsed.gamepad[act.id];
         if (Array.isArray(list)) {
@@ -282,6 +295,11 @@ export function loadControlBindings(): ControlBindings {
       if (!hadExplicitZoom) {
         merged.gamepad.pack = merged.gamepad.pack.filter(
           (b) => !(b.kind === 'button' && b.index === 11),
+        );
+      }
+      if (!hadExplicitScoreboard) {
+        merged.gamepad.menu = merged.gamepad.menu.filter(
+          (b) => !(b.kind === 'button' && b.index === 17),
         );
       }
     }

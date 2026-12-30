@@ -156,27 +156,56 @@ function buildSculptedStructure(
       grp.add(tip);
     }
   } else if (s.kind === 'tower') {
-    // Tapered sci-fi bastion radar tower with glowing conduits, roof crown & rotating radar dish!
-    const core = new THREE.Mesh(new THREE.BoxGeometry(w * 0.88, h, d * 0.88), alloyDark);
-    grp.add(core);
-
-    const armorShell = new THREE.Mesh(
-      new THREE.CylinderGeometry(w * 0.46, w * 0.66, h * 0.92, 4),
-      alloyMid,
-    );
-    armorShell.rotation.y = Math.PI / 4;
-    grp.add(armorShell);
-
-    // Vertical glowing plasma slits on all 4 faces
-    const slitA = new THREE.Mesh(new THREE.BoxGeometry(w * 0.94, h * 0.62, 0.7), glowMat);
-    const slitB = new THREE.Mesh(new THREE.BoxGeometry(0.7, h * 0.62, d * 0.94), glowMat);
-    slitA.position.y = h * 0.08;
-    slitB.position.y = h * 0.08;
-    grp.add(slitA, slitB);
-
-    const crown = new THREE.Mesh(new THREE.BoxGeometry(w * 1.08, 1.8, d * 1.08), alloyLight);
-    crown.position.y = h * 0.5 - 0.6;
-    grp.add(crown);
+    if (s.team === 0) {
+      // Diamond Sword: sleek faceted glacier-crystal spire tower with swept upper fins
+      const core = new THREE.Mesh(new THREE.CylinderGeometry(w * 0.42, w * 0.62, h, 6), alloyDark);
+      grp.add(core);
+      const blade = new THREE.Mesh(
+        new THREE.CylinderGeometry(w * 0.28, w * 0.56, h * 0.94, 4),
+        alloyLight,
+      );
+      blade.rotation.y = Math.PI / 4;
+      grp.add(blade);
+      const slitA = new THREE.Mesh(new THREE.BoxGeometry(w * 0.92, h * 0.68, 0.55), glowMat);
+      const slitB = new THREE.Mesh(new THREE.BoxGeometry(0.55, h * 0.68, d * 0.92), glowMat);
+      slitA.position.y = h * 0.08;
+      slitB.position.y = h * 0.08;
+      grp.add(slitA, slitB);
+      for (const ang of [0, Math.PI / 2, Math.PI, (Math.PI * 3) / 2]) {
+        const fin = new THREE.Mesh(new THREE.BoxGeometry(0.9, h * 0.45, 3.6), alloyLight);
+        fin.position.set(Math.sin(ang) * w * 0.45, h * 0.24, Math.cos(ang) * d * 0.45);
+        fin.rotation.y = ang;
+        grp.add(fin);
+      }
+      const crown = new THREE.Mesh(new THREE.OctahedronGeometry(w * 0.36, 0), glowMat);
+      crown.position.y = h * 0.5 + 1.2;
+      grp.add(crown);
+    } else {
+      // Blood Eagle: rugged heavy industrial fortress bastion with horned parapet crown
+      const core = new THREE.Mesh(new THREE.BoxGeometry(w * 0.96, h, d * 0.96), alloyDark);
+      grp.add(core);
+      const buttressA = new THREE.Mesh(
+        new THREE.BoxGeometry(w * 1.08, h * 0.45, d * 0.42),
+        alloyMid,
+      );
+      const buttressB = new THREE.Mesh(
+        new THREE.BoxGeometry(w * 0.42, h * 0.45, d * 1.08),
+        alloyMid,
+      );
+      buttressA.position.y = -h * 0.26;
+      buttressB.position.y = -h * 0.26;
+      grp.add(buttressA, buttressB);
+      const band = new THREE.Mesh(new THREE.BoxGeometry(w * 1.04, 1.8, d * 1.04), glowMat);
+      band.position.y = h * 0.24;
+      grp.add(band);
+      for (const cx2 of [-1, 1]) {
+        for (const cz2 of [-1, 1]) {
+          const horn = new THREE.Mesh(new THREE.BoxGeometry(2.2, 4.4, 2.2), alloyLight);
+          horn.position.set(cx2 * w * 0.44, h * 0.5 + 1.4, cz2 * d * 0.44);
+          grp.add(horn);
+        }
+      }
+    }
 
     // Rotating roof radar mast!
     const radarPivot = new THREE.Group();
@@ -253,19 +282,82 @@ function buildSculptedStructure(
         grp.add(thruster);
       }
     }
+  } else if (s.kind === 'ramp') {
+    // Exact skiable wedge ramp matching physics AABB + rampDir with glowing edge rails!
+    const hw = w * 0.5;
+    const hh = h * 0.5;
+    const hd = d * 0.5;
+    const dir = s.rampDir ?? '+z';
+    const yAt = (lx: number, lz: number): number => {
+      if (dir === '+z') return -hh + ((lz + hd) / d) * h;
+      if (dir === '-z') return -hh + ((hd - lz) / d) * h;
+      if (dir === '+x') return -hh + ((lx + hw) / w) * h;
+      return -hh + ((hw - lx) / w) * h;
+    };
+    const p000 = [-hw, -hh, -hd];
+    const p100 = [hw, -hh, -hd];
+    const p001 = [-hw, -hh, hd];
+    const p101 = [hw, -hh, hd];
+    const p010 = [-hw, yAt(-hw, -hd), -hd];
+    const p110 = [hw, yAt(hw, -hd), -hd];
+    const p011 = [-hw, yAt(-hw, hd), hd];
+    const p111 = [hw, yAt(hw, hd), hd];
+    const verts: number[] = [];
+    const tri = (a: number[], b: number[], c: number[]) => {
+      verts.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+    };
+    const quad = (a: number[], b: number[], c: number[], qd: number[]) => {
+      tri(a, b, c);
+      tri(a, c, qd);
+    };
+    // Top sloped ski surface
+    quad(p010, p011, p111, p110);
+    // Bottom face
+    quad(p000, p100, p101, p001);
+    // 4 sides (degenerate triangles on low lip are harmless)
+    quad(p000, p001, p011, p010);
+    quad(p101, p100, p110, p111);
+    quad(p100, p000, p010, p110);
+    quad(p001, p101, p111, p011);
+
+    const wedgeGeo = new THREE.BufferGeometry();
+    wedgeGeo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    wedgeGeo.computeVertexNormals();
+    const wedgeMesh = new THREE.Mesh(wedgeGeo, alloyMid);
+    grp.add(wedgeMesh);
+
+    // Subtle glowing edge guide rails along the ski-ramp slope
+    const railLen = dir === '+z' || dir === '-z' ? Math.hypot(d, h) : Math.hypot(w, h);
+    const pitchAng = Math.atan2(h, dir === '+z' || dir === '-z' ? d : w);
+    const railGeo =
+      dir === '+z' || dir === '-z'
+        ? new THREE.BoxGeometry(0.45, 0.45, railLen)
+        : new THREE.BoxGeometry(railLen, 0.45, 0.45);
+    for (const side of [-1, 1]) {
+      const rail = new THREE.Mesh(railGeo, glowMat);
+      if (dir === '+z' || dir === '-z') {
+        rail.position.set(side * (hw - 0.25), 0.15, 0);
+        rail.rotation.x = dir === '+z' ? -pitchAng : pitchAng;
+      } else {
+        rail.position.set(0, 0.15, side * (hd - 0.25));
+        rail.rotation.z = dir === '+x' ? pitchAng : -pitchAng;
+      }
+      grp.add(rail);
+    }
   } else {
-    // Rear Base Command Bunker with sloped roof, illuminated hangar portal & energy stripe
-    const main = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), alloyDark);
+    // Flush modular Base Hangar Wall / Sniper Deck Slab (zero blocking doorway boxes!)
+    const isRoof = s.id.startsWith('hangar-roof-') || s.id.startsWith('ship-eng-deck-');
+    const main = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), isRoof ? alloyMid : alloyDark);
     grp.add(main);
-    const roof = new THREE.Mesh(new THREE.BoxGeometry(w * 0.84, 3.2, d * 0.84), alloyLight);
-    roof.position.y = h * 0.5 + 1.4;
-    grp.add(roof);
-    const stripe = new THREE.Mesh(new THREE.BoxGeometry(w + 0.5, 1.1, d + 0.5), glowMat);
-    stripe.position.y = h * 0.22;
-    grp.add(stripe);
-    const portal = new THREE.Mesh(new THREE.BoxGeometry(w * 0.38, h * 0.52, d + 0.6), glowMat);
-    portal.position.y = -h * 0.16;
-    grp.add(portal);
+    if (isRoof) {
+      const trim = new THREE.Mesh(new THREE.BoxGeometry(w + 0.4, 0.45, d + 0.4), glowMat);
+      trim.position.y = h * 0.5 - 0.15;
+      grp.add(trim);
+    } else {
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(w + 0.35, 0.75, d + 0.35), glowMat);
+      stripe.position.y = h * 0.28;
+      grp.add(stripe);
+    }
   }
 
   parent.add(grp);

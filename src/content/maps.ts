@@ -1,5 +1,5 @@
 import { clamp, normalize3, type Vec3 } from '../sim/detMath';
-import { KATABATIC_SPIRE } from '../sim/terrain';
+import { buildEnterableBase, KATABATIC_SPIRE } from '../sim/terrain';
 import type { MapDefinition, MapId, StaticBox } from '../sim/types';
 
 function gauss2(x: number, z: number, cx: number, cz: number, sx: number, sz: number): number {
@@ -19,69 +19,6 @@ function makeNormalFn(heightAt: (x: number, z: number) => number): (x: number, z
   };
 }
 
-function buildStandardBase(
-  structures: StaticBox[],
-  heightAt: (x: number, z: number) => number,
-  bzAbs: number,
-  colorDark: number,
-  colorMid: number,
-): void {
-  const teams: Array<{ team: 0 | 1; zSign: number; accent: number }> = [
-    { team: 0, zSign: 1, accent: 0x00e5ff },
-    { team: 1, zSign: -1, accent: 0xff3b5c },
-  ];
-  for (const { team, zSign, accent } of teams) {
-    const bz = bzAbs * zSign;
-    const baseGround = heightAt(0, bz);
-    structures.push({
-      id: `stand-${team}`,
-      minX: -9.5,
-      maxX: 9.5,
-      minY: baseGround - 5,
-      maxY: baseGround + 1.5,
-      minZ: bz - 9.5,
-      maxZ: bz + 9.5,
-      colorHex: colorDark,
-      accentHex: accent,
-      team,
-      kind: 'stand',
-    });
-    for (const xSign of [-1, 1]) {
-      const tx = 27 * xSign;
-      const tz = bz + 12 * zSign;
-      const ty = heightAt(tx, tz);
-      structures.push({
-        id: `tower-${team}-${xSign > 0 ? 'e' : 'w'}`,
-        minX: tx - 7,
-        maxX: tx + 7,
-        minY: ty - 8,
-        maxY: ty + 22,
-        minZ: tz - 7,
-        maxZ: tz + 7,
-        colorHex: colorMid,
-        accentHex: accent,
-        team,
-        kind: 'tower',
-      });
-    }
-    const az = bz + 32 * zSign;
-    const ay = heightAt(0, az);
-    structures.push({
-      id: `base-wall-${team}`,
-      minX: -22,
-      maxX: 22,
-      minY: ay - 8,
-      maxY: ay + 14,
-      minZ: az - 7,
-      maxZ: az + 7,
-      colorHex: colorDark,
-      accentHex: accent,
-      team,
-      kind: 'base',
-    });
-  }
-}
-
 function buildMirroredSpawns(
   heightAt: (x: number, z: number) => number,
   launchZ: number,
@@ -93,7 +30,7 @@ function buildMirroredSpawns(
     [26, (launchZ + 10) * zSign],
     [-46, (launchZ + 22) * zSign],
     [46, (launchZ + 22) * zSign],
-    [0, (launchZ + 62) * zSign],
+    [0, (launchZ + 92) * zSign],
   ];
   return pts.map(([x, z]) => ({ x, y: heightAt(x, z) + 2.0, z }));
 }
@@ -185,7 +122,7 @@ function sunburstHeight(x: number, z: number): number {
 export const SUNBURST_CANYON: MapDefinition = (() => {
   const normalAt = makeNormalFn(sunburstHeight);
   const structures: StaticBox[] = [];
-  buildStandardBase(structures, sunburstHeight, 320, 0x3b241d, 0x5c3627);
+  buildEnterableBase(structures, sunburstHeight, 320, 0x3b241d, 0x5c3627);
   // Twin canyon rock-arch span pillars at Z = +/-95m
   for (const zOff of [-92, 92]) {
     for (const xSign of [-1, 1]) {
@@ -216,6 +153,36 @@ export const SUNBURST_CANYON: MapDefinition = (() => {
       colorHex: 0x5c2e1c,
       accentHex: 0xffa630,
       kind: 'arch',
+    });
+  }
+  // Signature high-clearance Sandstone Canyon Tunnel Canopy over center chute + twin mesa ski-ramps
+  const midY = sunburstHeight(0, 0);
+  structures.push({
+    id: 'canyon-tunnel-roof',
+    minX: -48,
+    maxX: 48,
+    minY: midY + 28,
+    maxY: midY + 32,
+    minZ: -26,
+    maxZ: 26,
+    colorHex: 0x693420,
+    accentHex: 0xffb84d,
+    kind: 'arch',
+  });
+  for (const zSign of [-1, 1]) {
+    const ry = sunburstHeight(0, 44 * zSign);
+    structures.push({
+      id: `canyon-ramp-${zSign}`,
+      minX: -12,
+      maxX: 12,
+      minY: ry - 1.0,
+      maxY: ry + 7.5,
+      minZ: 44 * zSign - 10,
+      maxZ: 44 * zSign + 10,
+      colorHex: 0x7a3d24,
+      accentHex: 0xffb84d,
+      kind: 'ramp',
+      rampDir: zSign > 0 ? '-z' : '+z',
     });
   }
   return {
@@ -321,6 +288,36 @@ export const CROSSFIRE_PLATFORMS: MapDefinition = (() => {
       team,
       kind: 'stand',
     });
+    // Lower Cruiser Engineering Deck beneath each hovering ship + bow ski-ramps!
+    structures.push({
+      id: `ship-eng-deck-${team}`,
+      minX: -24,
+      maxX: 24,
+      minY: deckY - 14,
+      maxY: deckY - 12,
+      minZ: bz - 14,
+      maxZ: bz + 14,
+      colorHex: 0x16293d,
+      accentHex: accent,
+      team,
+      kind: 'base',
+    });
+    for (const xSign of [-1, 1]) {
+      structures.push({
+        id: `ship-bow-ramp-${team}-${xSign > 0 ? 'e' : 'w'}`,
+        minX: xSign * 22 - 5,
+        maxX: xSign * 22 + 5,
+        minY: deckY - 12,
+        maxY: deckY,
+        minZ: zSign > 0 ? bz - 32 : bz + 14,
+        maxZ: zSign > 0 ? bz - 14 : bz + 32,
+        colorHex: 0x264361,
+        accentHex: accent,
+        team,
+        kind: 'ramp',
+        rampDir: zSign > 0 ? '+z' : '-z',
+      });
+    }
     // Twin bridge radar towers on ship stern
     for (const xSign of [-1, 1]) {
       structures.push({
@@ -441,8 +438,8 @@ function raindanceHeight(x: number, z: number): number {
 export const RAINDANCE_BASIN: MapDefinition = (() => {
   const normalAt = makeNormalFn(raindanceHeight);
   const structures: StaticBox[] = [];
-  buildStandardBase(structures, raindanceHeight, 336, 0x1e2e2a, 0x2c423b);
-  // Central highland relay spire
+  buildEnterableBase(structures, raindanceHeight, 336, 0x1e2e2a, 0x2c423b);
+  // Central highland relay spire + twin ski-ramps
   const midY = raindanceHeight(0, 0);
   structures.push({
     id: 'rd-mid-spire',
@@ -456,6 +453,22 @@ export const RAINDANCE_BASIN: MapDefinition = (() => {
     accentHex: 0x52ff9a,
     kind: 'spire',
   });
+  for (const xSign of [-1, 1]) {
+    const ry = raindanceHeight(xSign * 26, 0);
+    structures.push({
+      id: `rd-ramp-${xSign}`,
+      minX: xSign * 26 - 8,
+      maxX: xSign * 26 + 8,
+      minY: ry - 1.0,
+      maxY: ry + 7.0,
+      minZ: -9,
+      maxZ: 9,
+      colorHex: 0x2c4a40,
+      accentHex: 0x52ff9a,
+      kind: 'ramp',
+      rampDir: xSign > 0 ? '-x' : '+x',
+    });
+  }
   return {
     id: 'raindance-basin',
     name: 'Raindance Basin',
@@ -546,6 +559,23 @@ export const CRUCIBLE_BOWL: MapDefinition = (() => {
       accentHex: accent,
       team,
       kind: 'stand',
+    });
+  }
+  // Twin quarterpipe launch kickers at north/south coping lips
+  for (const zSign of [-1, 1]) {
+    const ry = crucibleHeight(0, 140 * zSign);
+    structures.push({
+      id: `crucible-ramp-${zSign}`,
+      minX: -12,
+      maxX: 12,
+      minY: ry - 1.0,
+      maxY: ry + 8.0,
+      minZ: 140 * zSign - 10,
+      maxZ: 140 * zSign + 10,
+      colorHex: 0x2b2236,
+      accentHex: 0xff5a26,
+      kind: 'ramp',
+      rampDir: zSign > 0 ? '+z' : '-z',
     });
   }
   // 4 dramatic obsidian lava-accent arena spires ringing the halfpipe

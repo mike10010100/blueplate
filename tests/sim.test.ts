@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { ARMOR_CLASSES } from '../src/content/loadouts';
-import { len3, MS_TO_KMH, SIM_DT } from '../src/sim/detMath';
-import { KATABATIC_SPIRE } from '../src/sim/terrain';
-import { neutralInput } from '../src/sim/types';
+import { computeBotInput } from '../src/sim/ai';
+import { applyDamageToBaseObject } from '../src/sim/baseObjects';
+import { DetRng, len3, MS_TO_KMH, SIM_DT } from '../src/sim/detMath';
+import { KATABATIC_SPIRE, resolveStructureCollisions } from '../src/sim/terrain';
+import { neutralInput, type SimEvent, type StaticBox } from '../src/sim/types';
 import { GameWorld } from '../src/sim/world';
 import { VgsController } from '../src/ui/vgs';
 
@@ -260,5 +262,182 @@ describe('blueplate 120 Hz skiing, downjet, and impulse physics', () => {
     expect(testShot(0, enemyArmor.height - 0.15)).toBe(true); // Helmet direct hit
     expect(testShot(0, 0.25)).toBe(true); // Ski-boot direct hit
     expect(testShot(enemyArmor.radius + 1.1, enemyArmor.height * 0.5)).toBe(false); // Clean lateral miss
+  });
+
+  it('drops collectible nuggets on kill, heals/refills on pickup, and punts dropped flags on splash', () => {
+    const w = new GameWorld({ mode: 'ctf', botsPerTeam: 2, seed: 88 });
+    const h = w.getHuman();
+    const enemy = w.players.find((p) => p.team !== h.team);
+    expect(enemy).toBeDefined();
+    if (!enemy) return;
+
+    const baseY = KATABATIC_SPIRE.heightAt(0, 0) + 18;
+    h.pos = { x: 0, y: baseY, z: 12 };
+    h.vel = { x: 0, y: 0, z: 0 };
+    h.hp = 500;
+    h.grenadeAmmo = 1;
+    h.fireCooldown = 0;
+    enemy.pos = { x: 0, y: baseY, z: 0 };
+    enemy.vel = { x: 0, y: 0, z: 0 };
+    enemy.hp = 100;
+    enemy.fireCooldown = 99;
+
+    // Kill enemy -> spawns collectible nugget!
+    for (let i = 0; i < 40 && enemy.alive; i++) {
+      w.step(i === 0 ? { ...neutralInput(0, 0), fire: true } : neutralInput(0, 0), SIM_DT);
+    }
+    expect(enemy.alive).toBe(false);
+    expect(h.alive).toBe(true);
+    expect(w.nuggets.length).toBeGreaterThanOrEqual(1);
+
+    // Move human onto nugget -> heals +35% HP & +1 grenade!
+    const nug = w.nuggets[0];
+    const hpBeforePickup = h.hp;
+    h.pos = { x: nug.pos.x, y: nug.pos.y, z: nug.pos.z };
+    h.vel = { x: 0, y: 0, z: 0 };
+    const pickupEvs = w.step(neutralInput(0, 0), SIM_DT);
+    expect(pickupEvs.some((e) => e.type === 'pickup' && e.actorId === h.id)).toBe(true);
+    expect(h.hp).toBeGreaterThan(hpBeforePickup + 200);
+    expect(h.grenadeAmmo).toBe(2);
+
+    // Flag punting: drop enemy flag at ground level, fire Spinfusor beside it -> launches upward!
+    const fl = w.flags[1];
+    fl.atHome = false;
+    fl.carrierId = null;
+    fl.returnTimer = 30.0;
+    const fz = 40;
+    const fy = KATABATIC_SPIRE.heightAt(0, fz);
+    fl.pos = { x: 0, y: fy + 0.6, z: fz };
+    fl.vel = { x: 0, y: 0, z: 0 };
+    h.pos = { x: 0, y: fy + 0.5, z: fz + 8 };
+    h.vel = { x: 0, y: 0, z: 0 };
+    h.fireCooldown = 0;
+    for (let i = 0; i < 35; i++) {
+      w.step(i === 0 ? { ...neutralInput(0, -0.22), fire: true } : neutralInput(0, 0), SIM_DT);
+    }
+    expect(fl.vel.y).toBeGreaterThan(4.0);
+  });
+
+  it('awards HIGH-SPEED GRAB, FLAG DEFENDER, and GENERHATER accolades and reloads 40-round Chaingun', () => {
+    const w = new GameWorld({ mode: 'ctf', botsPerTeam: 2, basePlayEnabled: true, seed: 91 });
+    const h = w.getHuman();
+    const enemyFlag = w.flags[1];
+
+    // 1. HIGH-SPEED GRAB (>= 180 km/h)
+    h.pos = { x: enemyFlag.pos.x, y: enemyFlag.pos.y, z: enemyFlag.pos.z };
+    h.vel = { x: 0, y: 0, z: -56 }; // ~201 km/h!
+    const grabEvs = w.step(neutralInput(0, 0), SIM_DT);
+    expect(grabEvs.some((e) => e.type === 'accolade' && e.label === 'HIGH-SPEED GRAB')).toBe(true);
+
+    // 2. GENERHATER on destroying enemy generator
+    const beGen = w.baseObjects.find((o) => o.team === 1 && o.kind === 'generator');
+    expect(beGen).toBeDefined();
+    if (beGen) {
+      const evs: SimEvent[] = [];
+      applyDamageToBaseObject(beGen, 3000, h.id, 0, 'fusion_mortar', true, {
+        map: w.map,
+        players: w.players,
+        flags: w.flags,
+        drones: w.drones,
+        baseObjects: w.baseObjects,
+        vehicles: w.vehicles,
+        projectiles: w.projectiles,
+        events: evs,
+        timeSec: w.timeSec,
+        nextProjectileId: () => 5000,
+        onPlayerKilled: () => {},
+      });
+      expect(evs.some((e) => e.type === 'accolade' && e.label === 'GENERHATER')).toBe(true);
+    }
+
+    // 3. FLAG DEFENDER on killing enemy carrying DS flag
+    const enemy = w.players.find((p) => p.team === 1);
+    expect(enemy).toBeDefined();
+    if (enemy) {
+      const dsFlag = w.flags[0];
+      dsFlag.carrierId = enemy.id;
+      dsFlag.atHome = false;
+      enemy.carryingFlagTeam = 0;
+      const baseY = KATABATIC_SPIRE.heightAt(0, 0) + 18;
+      h.pos = { x: 0, y: baseY, z: 12 };
+      h.vel = { x: 0, y: 0, z: 0 };
+      h.fireCooldown = 0;
+      enemy.pos = { x: 0, y: baseY, z: 0 };
+      enemy.vel = { x: 0, y: 0, z: 0 };
+      enemy.hp = 100;
+      let sawDefender = false;
+      for (let i = 0; i < 40; i++) {
+        const evs = w.step(
+          i === 0 ? { ...neutralInput(0, 0), fire: true } : neutralInput(0, 0),
+          SIM_DT,
+        );
+        if (evs.some((e) => e.type === 'accolade' && e.label === 'FLAG DEFENDER')) {
+          sawDefender = true;
+        }
+      }
+      expect(sawDefender).toBe(true);
+    }
+
+    // 4. Chaingun 40-round magazine triggers reload and refills cleanly
+    w.setHumanLoadout('light', 'downjet', ['light_spinfusor', 'chaingun']);
+    expect(h.ammoInMag[1]).toBe(40);
+    for (let i = 0; i < 650 && h.reloadTimer <= 0; i++) {
+      w.step({ ...neutralInput(0, 0), weaponSlot: 1, fire: true }, SIM_DT);
+    }
+    expect(h.reloadTimer).toBeGreaterThan(0);
+    for (let i = 0; i < 200; i++) {
+      w.step({ ...neutralInput(0, 0), weaponSlot: 1, fire: false }, SIM_DT);
+    }
+    expect(h.reloadTimer).toBe(0);
+    expect(h.ammoInMag[1]).toBe(40);
+  });
+
+  it('respects LOS in bot AI and elevates players smoothly onto sloped ski-ramps', () => {
+    const w = new GameWorld({ mode: 'ctf', botsPerTeam: 5, basePlayEnabled: true, seed: 105 });
+    const bot = w.players.find((p) => p.isBot && p.team === 0);
+    const enemy = w.players.find((p) => p.team === 1);
+    expect(bot).toBeDefined();
+    expect(enemy).toBeDefined();
+    if (!bot || !enemy) return;
+
+    // Place bot and enemy on opposite sides of Katabatic's thick central cliff mound (no LOS!)
+    bot.botRole = 'duelist';
+    bot.botBoostTimer = 99;
+    bot.pos = { x: -135, y: KATABATIC_SPIRE.heightAt(-135, 0) + 1.0, z: 0 };
+    enemy.pos = { x: -40, y: KATABATIC_SPIRE.heightAt(-40, 0) + 1.0, z: 0 };
+    const botInp = computeBotInput(
+      bot,
+      [bot, enemy],
+      w.flags,
+      w.map,
+      'ctf',
+      'veteran',
+      new DetRng(1),
+      SIM_DT,
+      w.baseObjects,
+      w.vehicles,
+      10,
+    );
+    expect(botInp.fire).toBe(false);
+
+    // Ramp collision lifts player linearly along wedge surface
+    const ramp: StaticBox = {
+      id: 'test-ramp',
+      minX: -5,
+      maxX: 5,
+      minY: 0,
+      maxY: 10,
+      minZ: 0,
+      maxZ: 20,
+      colorHex: 0xffffff,
+      kind: 'ramp',
+      rampDir: '+z',
+    };
+    const pos = { x: 0, y: 4.5, z: 10 };
+    const vel = { x: 0, y: -2, z: 20 };
+    const res = resolveStructureCollisions(pos, vel, 0.8, 2.0, [ramp], true);
+    expect(res.hitFloor).toBe(true);
+    expect(pos.y).toBeCloseTo(5.0, 2);
+    expect(vel.y).toBeGreaterThan(0); // Redirected upward along ramp slope!
   });
 });

@@ -104,6 +104,8 @@ export interface HudCallbacks {
   onJoinManualOffer: (code: string) => Promise<string>;
   onPostMatchToBluesky: () => Promise<void>;
   onLeaveMultiplayer: () => Promise<void>;
+  onRematch: () => void;
+  onNextMap: () => void;
   onEquipTribe: (draft: TribeDraft | null) => void;
   onPublishTribe: (draft: TribeDraft) => Promise<string>;
   onPostTribeScrim: (draft: TribeDraft, tribeUri: string | null) => Promise<void>;
@@ -322,6 +324,26 @@ export class HudController {
   private elVgsFeed!: HTMLElement;
   private elVgsMenu!: HTMLElement;
   private elClickLock!: HTMLElement;
+  private elScoreboard!: HTMLElement;
+  private elKillcamBanner!: HTMLElement;
+  private elPodium!: HTMLElement;
+  private lastScoreboardRenderMs = 0;
+  private podiumOpen = false;
+  private podiumDeadlineMs = 0;
+  private podiumAutoRotated = false;
+  private lastPodiumTickSec = -1;
+
+  isPodiumOpen(): boolean {
+    return this.podiumOpen;
+  }
+
+  resetPodium(): void {
+    this.podiumOpen = false;
+    this.podiumAutoRotated = false;
+    this.podiumDeadlineMs = 0;
+    this.lastPodiumTickSec = -1;
+    if (this.elPodium) this.elPodium.className = 'podium-overlay';
+  }
 
   constructor(
     hudRoot: HTMLElement,
@@ -571,8 +593,30 @@ export class HudController {
         this.incomingDmgUntil = now + 700;
       } else if (ev.type === 'accolade' && ev.actorId === humanId && ev.label) {
         this.accoladeText = ev.label;
-        this.accoladeSub = ev.value ? `MIDAIR DIRECT · ${ev.value}M ALTITUDE` : 'MIDAIR DIRECT HIT';
+        if (ev.label === 'HIGH-SPEED GRAB' || ev.label === 'E-GRAB' || ev.label === 'FLAG PASS') {
+          this.accoladeSub = ev.value ? `FLAG PLAY · ${ev.value} KM/H` : 'CLUTCH FLAG PLAY';
+        } else if (ev.label === 'ARTILLERY SHOT') {
+          this.accoladeSub = ev.value ? `LONG-RANGE MORTAR · ${ev.value}M` : 'LONG-RANGE MORTAR';
+        } else if (ev.label === 'GENERHATER') {
+          this.accoladeSub = 'ENEMY GENERATOR DESTROYED · +250';
+        } else if (ev.label === 'FLAG DEFENDER') {
+          this.accoladeSub = 'CARRIER ELIMINATED · +200';
+        } else if (
+          ev.label === 'KILLING SPREE' ||
+          ev.label === 'RAMPAGE' ||
+          ev.label === 'UNSTOPPABLE'
+        ) {
+          this.accoladeSub = ev.value ? `${ev.value} ELIMINATIONS IN A ROW` : 'STREAK BONUS';
+        } else {
+          this.accoladeSub = ev.value
+            ? `MIDAIR DIRECT · ${ev.value}M ALTITUDE`
+            : 'MIDAIR DIRECT HIT';
+        }
         this.accoladeUntil = now + 2400;
+      } else if (ev.type === 'pickup' && ev.actorId === humanId) {
+        this.accoladeText = 'AMMO & HEALTH NUGGET';
+        this.accoladeSub = '+35% ARMOR · +1 GRENADE · MAG REFILLED';
+        this.accoladeUntil = now + 1350;
       } else if (ev.type === 'flag_cap' && ev.label) {
         const actor = world.players.find((p) => p.id === ev.actorId);
         this.accoladeText = ev.label;
@@ -676,6 +720,7 @@ export class HudController {
     ghostRadarPos?: { x: number; z: number } | null,
     frameNowMs?: number,
     zoomLevel: 1 | 2 | 4 = 1,
+    scoreboardHeld = false,
   ): void {
     const p = world.getHuman();
     const speedKmh = Math.round(len3(p.vel.x, p.vel.y, p.vel.z) * MS_TO_KMH);
@@ -714,16 +759,16 @@ export class HudController {
           <span class="hud-pill"><kbd>SPACE</kbd> JET UP</span>
           <span class="hud-pill"><kbd>SHIFT</kbd> DIVE</span>
           <span class="hud-pill"><kbd>RMB/Z</kbd> SKI</span>
-          <span class="hud-pill"><kbd>LMB</kbd> FIRE</span>
-          <span class="hud-pill dim"><kbd>TAB</kbd> MENU</span>
+          <span class="hud-pill"><kbd>TAB</kbd> SCORES</span>
+          <span class="hud-pill dim"><kbd>M</kbd> MENU</span>
         `;
       } else {
         this.elHints.innerHTML = `
           <span class="hud-pill"><kbd>SPACE</kbd> SKI</span>
           <span class="hud-pill"><kbd>RMB</kbd> JET</span>
           <span class="hud-pill"><kbd>SHIFT</kbd> DIVE</span>
-          <span class="hud-pill"><kbd>LMB</kbd> FIRE</span>
-          <span class="hud-pill dim"><kbd>TAB</kbd> MENU</span>
+          <span class="hud-pill"><kbd>TAB</kbd> SCORES</span>
+          <span class="hud-pill dim"><kbd>M</kbd> MENU</span>
         `;
       }
     }
@@ -781,7 +826,11 @@ export class HudController {
       this.elKillConfirm.className = 'kill-confirm-banner';
     }
 
-    if (p.fireCooldown > 0.02 && activeSpec.fireIntervalSec >= 0.45) {
+    if (p.reloadTimer > 0 && activeSpec.reloadSec) {
+      const pct = Math.max(0, Math.min(100, (1 - p.reloadTimer / activeSpec.reloadSec) * 100));
+      this.elReloadWrap.style.opacity = '1';
+      this.elReloadFill.style.width = `${pct}%`;
+    } else if (p.fireCooldown > 0.02 && activeSpec.fireIntervalSec >= 0.45) {
       const pct = Math.max(
         0,
         Math.min(100, (1 - p.fireCooldown / activeSpec.fireIntervalSec) * 100),
@@ -975,10 +1024,21 @@ export class HudController {
     } else {
       const hpPct = Math.max(0, Math.min(100, (p.hp / p.maxHp) * 100));
       const enPct = Math.max(0, Math.min(100, (p.energy / p.maxEnergy) * 100));
-      this.elHpText.textContent = `${Math.ceil(p.hp)} / ${p.maxHp}`;
+      const isRegenActive = p.alive && p.hp < p.maxHp - 0.5 && p.hpRegenTimer <= 0;
+      const regenTxt =
+        p.alive && p.hp < p.maxHp - 0.5 && p.hpRegenTimer > 0
+          ? ` · REGEN ${Math.ceil(p.hpRegenTimer)}s`
+          : isRegenActive
+            ? ' · +REGEN'
+            : '';
+      this.elHpText.textContent = `${Math.ceil(p.hp)} / ${p.maxHp}${regenTxt}`;
       this.elEnText.textContent = `${Math.round(p.energy)} / ${p.maxEnergy}`;
       this.elHpBar.style.width = `${hpPct}%`;
-      this.elHpBar.className = hpPct < 30 ? 'bar-fill hp low' : 'bar-fill hp';
+      this.elHpBar.className = isRegenActive
+        ? 'bar-fill hp regen'
+        : hpPct < 30
+          ? 'bar-fill hp low'
+          : 'bar-fill hp';
       this.elEnBar.style.width = `${enPct}%`;
 
       let promptText = '';
@@ -1047,13 +1107,20 @@ export class HudController {
             promptFamily,
           )
         : '';
+      const fmtMag = (slot: 0 | 1): string => {
+        const sp = WEAPONS[p.weapons[slot]];
+        if (sp.magSize === undefined) return '';
+        if (p.activeSlot === slot && p.reloadTimer > 0) return ' · RELOAD';
+        const cur = Math.min(sp.magSize, p.ammoInMag[slot]);
+        return ` · ${cur}/${sp.magSize}`;
+      };
       this.elWep0.textContent = usingGamepad
-        ? `${p.activeSlot === 0 ? '▸ ' : ''}${w0.shortName}${p.activeSlot === 1 ? ` [${swapHint}]` : ''}`
-        : `[1] ${w0.shortName}`;
+        ? `${p.activeSlot === 0 ? '▸ ' : ''}${w0.shortName}${fmtMag(0)}${p.activeSlot === 1 ? ` [${swapHint}]` : ''}`
+        : `[1] ${w0.shortName}${fmtMag(0)}`;
       this.elWep0.className = p.activeSlot === 0 ? 'weapon-item active' : 'weapon-item';
       this.elWep1.textContent = usingGamepad
-        ? `${p.activeSlot === 1 ? '▸ ' : ''}${w1.shortName}${p.activeSlot === 0 ? ` [${swapHint}]` : ''}`
-        : `[2] ${w1.shortName}`;
+        ? `${p.activeSlot === 1 ? '▸ ' : ''}${w1.shortName}${fmtMag(1)}${p.activeSlot === 0 ? ` [${swapHint}]` : ''}`
+        : `[2] ${w1.shortName}${fmtMag(1)}`;
       this.elWep1.className = p.activeSlot === 1 ? 'weapon-item active' : 'weapon-item';
       const gKey = usingGamepad
         ? formatGamepadBinding(
@@ -1105,9 +1172,183 @@ export class HudController {
       this.elVgsMenu.style.display = 'none';
     }
 
-    // Hide pointer-lock prompt completely when playing with a controller!
+    // Hide pointer-lock prompt completely when playing with a controller or viewing podium/scoreboard!
     this.elClickLock.style.display =
-      !this.dialog.open && !pointerLocked && !usingGamepad ? 'block' : 'none';
+      !this.dialog.open && !pointerLocked && !usingGamepad && !this.podiumOpen ? 'block' : 'none';
+
+    // Killer Follow-Cam banner when dead
+    if (!p.alive && !this.dialog.open && !this.podiumOpen) {
+      const killer =
+        p.lastKilledBy != null && p.lastKilledBy !== p.id
+          ? world.getPlayerById(p.lastKilledBy)
+          : undefined;
+      const wepLabel = p.lastKilledWeapon
+        ? p.lastKilledWeapon.replace(/_/g, ' ').toUpperCase()
+        : 'IMPACT';
+      if (killer) {
+        const kSpd = Math.round(len3(killer.vel.x, killer.vel.y, killer.vel.z) * MS_TO_KMH);
+        this.elKillcamBanner.innerHTML = `
+          <div class="kc-title">ELIMINATED BY <strong>${escapeHtml(killer.handle)}</strong></div>
+          <div class="kc-meta">${escapeHtml(wepLabel)} · ${Math.ceil(Math.max(0, killer.hp))}/${killer.maxHp} HP · ${kSpd} KM/H · RESPAWN ${p.respawnTimer.toFixed(1)}S</div>
+        `;
+      } else {
+        this.elKillcamBanner.innerHTML = `
+          <div class="kc-title">ELIMINATED</div>
+          <div class="kc-meta">${escapeHtml(wepLabel)} · RESPAWN ${p.respawnTimer.toFixed(1)}S</div>
+        `;
+      }
+      this.elKillcamBanner.className = 'killcam-banner show';
+    } else {
+      this.elKillcamBanner.className = 'killcam-banner';
+    }
+
+    // Live Hold-Tab Scoreboard (throttled ~6 Hz when visible)
+    if (scoreboardHeld && !this.dialog.open && !this.podiumOpen) {
+      this.elScoreboard.className = 'scoreboard-overlay show';
+      if (now - this.lastScoreboardRenderMs >= 160) {
+        this.lastScoreboardRenderMs = now;
+        this.elScoreboard.innerHTML = this.buildScoreboardHtml(world);
+      }
+    } else {
+      this.elScoreboard.className = 'scoreboard-overlay';
+    }
+
+    // End-of-Match Podium & Awards Screen
+    if (
+      world.matchWinner !== null &&
+      world.config.mode !== 'timetrial' &&
+      world.config.mode !== 'sandbox'
+    ) {
+      if (!this.podiumOpen) {
+        this.podiumOpen = true;
+        this.podiumAutoRotated = false;
+        this.podiumDeadlineMs = now + 10_000;
+        this.lastPodiumTickSec = 10;
+        this.renderPodium(world, 10);
+        this.elPodium.className = 'podium-overlay show';
+      } else {
+        const remSec = Math.max(0, Math.ceil((this.podiumDeadlineMs - now) / 1000));
+        if (remSec !== this.lastPodiumTickSec) {
+          this.lastPodiumTickSec = remSec;
+          const elCd = this.elPodium.querySelector('[data-podium-countdown]');
+          if (elCd) elCd.textContent = `NEXT MAP IN ${remSec}S`;
+        }
+        if (now >= this.podiumDeadlineMs && !this.podiumAutoRotated) {
+          this.podiumAutoRotated = true;
+          this.callbacks.onNextMap();
+        }
+      }
+    } else if (this.podiumOpen) {
+      this.resetPodium();
+    }
+  }
+
+  private buildScoreboardHtml(world: GameWorld): string {
+    const humanId = world.getHuman().id;
+    const renderRow = (pl: GameWorld['players'][number]) => {
+      const cls = ARMOR_CLASSES[pl.armorClass].callsign;
+      const isMe = pl.id === humanId;
+      const flag = pl.carryingFlagTeam !== null ? ' ⚑' : '';
+      return `
+        <tr class="${isMe ? 'sb-me' : ''}">
+          <td class="sb-handle">${escapeHtml(pl.handle)}${isMe ? ' <span class="sb-you">YOU</span>' : ''}${flag}</td>
+          <td>${cls}</td>
+          <td>${pl.kills}/${pl.deaths}</td>
+          <td>${pl.flagCaps}</td>
+          <td>${pl.bluePlates}</td>
+          <td>${Math.round(pl.topSpeedKmh)}</td>
+          <td><strong>${Math.floor(pl.score)}</strong></td>
+          <td class="sb-type">${pl.isBot ? 'BOT' : 'LIVE'}</td>
+        </tr>
+      `;
+    };
+    const sortFn = (a: GameWorld['players'][number], b: GameWorld['players'][number]) =>
+      b.score - a.score || b.kills - a.kills;
+    const head =
+      '<thead><tr><th>PILOT</th><th>CLASS</th><th>K/D</th><th>CAPS</th><th>BP</th><th>KM/H</th><th>SCORE</th><th>TYPE</th></tr></thead>';
+
+    if (world.config.mode === 'rabbit') {
+      const ranked = [...world.players].sort(sortFn);
+      return `
+        <div class="sb-panel">
+          <div class="sb-header"><span>${escapeHtml(world.map.name.toUpperCase())} · RABBIT FFA</span><span>TARGET ${world.scoreLimit}</span></div>
+          <table class="sb-table">${head}<tbody>${ranked.map(renderRow).join('')}</tbody></table>
+        </div>
+      `;
+    }
+    const ds = world.players.filter((x) => x.team === 0).sort(sortFn);
+    const be = world.players.filter((x) => x.team === 1).sort(sortFn);
+    return `
+      <div class="sb-panel sb-two-col">
+        <div class="sb-header"><span>${escapeHtml(world.map.name.toUpperCase())} · ${world.config.mode.toUpperCase()}</span><span>FIRST TO ${world.scoreLimit}</span></div>
+        <div class="sb-teams">
+          <div>
+            <div class="sb-team-hdr ds">DIAMOND SWORD <strong>${world.teamScores[0]}</strong></div>
+            <table class="sb-table">${head}<tbody>${ds.map(renderRow).join('')}</tbody></table>
+          </div>
+          <div>
+            <div class="sb-team-hdr be">BLOOD EAGLE <strong>${world.teamScores[1]}</strong></div>
+            <table class="sb-table">${head}<tbody>${be.map(renderRow).join('')}</tbody></table>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private renderPodium(world: GameWorld, remSec: number): void {
+    const h = world.getHuman();
+    const won =
+      world.config.mode === 'rabbit'
+        ? world.rabbitWinnerHandle === h.handle
+        : world.matchWinner === h.team;
+    const sorted = (
+      fn: (a: GameWorld['players'][number], b: GameWorld['players'][number]) => number,
+    ) => [...world.players].sort(fn)[0];
+    const mvp = sorted((a, b) => b.score - a.score);
+    const topCap = sorted((a, b) => b.flagCaps - a.flagCaps || b.score - a.score);
+    const topBp = sorted((a, b) => b.bluePlates - a.bluePlates || b.kills - a.kills);
+    const topSpd = sorted((a, b) => b.topSpeedKmh - a.topSpeedKmh);
+    const headline =
+      world.config.mode === 'rabbit'
+        ? `${escapeHtml((world.rabbitWinnerHandle ?? mvp.handle).toUpperCase())} WINS`
+        : won
+          ? 'VICTORY'
+          : 'DEFEAT';
+
+    this.elPodium.innerHTML = `
+      <div class="podium-card">
+        <div class="podium-kicker">${escapeHtml(world.map.name.toUpperCase())} · ${world.config.mode.toUpperCase()}</div>
+        <h2 class="podium-title ${won ? 'win' : 'loss'}">${headline}</h2>
+        <div class="podium-score">
+          <span class="ds">DS ${world.teamScores[0]}</span>
+          <span class="sep">—</span>
+          <span class="be">BE ${world.teamScores[1]}</span>
+        </div>
+        <div class="podium-awards">
+          <div class="award-box"><div class="award-lbl">★ MVP</div><div class="award-name">${escapeHtml(mvp.handle)}</div><div class="award-val">${Math.floor(mvp.score)} PTS</div></div>
+          <div class="award-box"><div class="award-lbl">⚑ TOP CAPPER</div><div class="award-name">${escapeHtml(topCap.handle)}</div><div class="award-val">${topCap.flagCaps} CAPS</div></div>
+          <div class="award-box"><div class="award-lbl">◎ BLUE PLATE ACE</div><div class="award-name">${escapeHtml(topBp.handle)}</div><div class="award-val">${topBp.bluePlates} BP</div></div>
+          <div class="award-box"><div class="award-lbl">⚡ SPEED DEMON</div><div class="award-name">${escapeHtml(topSpd.handle)}</div><div class="award-val">${Math.round(topSpd.topSpeedKmh)} KM/H</div></div>
+        </div>
+        <div class="podium-countdown" data-podium-countdown>NEXT MAP IN ${remSec}S</div>
+        <div class="btn-row" style="justify-content:center">
+          <button type="button" class="btn primary" data-podium-rematch>REMATCH</button>
+          <button type="button" class="btn" data-podium-next>NEXT MAP</button>
+          <button type="button" class="btn selected" data-podium-share>SHARE RECAP TO BLUESKY</button>
+        </div>
+      </div>
+    `;
+    this.elPodium.querySelector('[data-podium-rematch]')?.addEventListener('click', () => {
+      this.resetPodium();
+      this.callbacks.onRematch();
+    });
+    this.elPodium.querySelector('[data-podium-next]')?.addEventListener('click', () => {
+      this.resetPodium();
+      this.callbacks.onNextMap();
+    });
+    this.elPodium.querySelector('[data-podium-share]')?.addEventListener('click', () => {
+      void this.callbacks.onPostMatchToBluesky();
+    });
   }
 
   private updateFloatingDamagePopups(
@@ -1576,7 +1817,10 @@ export class HudController {
       <div class="killfeed" id="bp-killfeed"></div>
       <div class="vgs-menu" id="bp-vgs-menu" style="display:none"></div>
       <div class="vgs-feed" id="bp-vgs-feed"></div>
-      <div class="click-to-lock" id="bp-click-lock" style="display:none">CLICK TO AIM WITH MOUSE · OR USE CONTROLLER STICKS · TAB FOR MENU</div>
+      <div class="click-to-lock" id="bp-click-lock" style="display:none">CLICK TO AIM WITH MOUSE · OR USE CONTROLLER STICKS · TAB SCORES · M MENU</div>
+      <div class="killcam-banner" id="bp-killcam-banner"></div>
+      <div class="scoreboard-overlay" id="bp-scoreboard"></div>
+      <div class="podium-overlay" id="bp-podium"></div>
       <div class="interact-prompt" id="bp-interact-prompt"></div>
 
       <div class="hud-bottom">
@@ -1665,6 +1909,9 @@ export class HudController {
     this.elVgsFeed = this.hudRoot.querySelector('#bp-vgs-feed') as HTMLElement;
     this.elVgsMenu = this.hudRoot.querySelector('#bp-vgs-menu') as HTMLElement;
     this.elClickLock = this.hudRoot.querySelector('#bp-click-lock') as HTMLElement;
+    this.elScoreboard = this.hudRoot.querySelector('#bp-scoreboard') as HTMLElement;
+    this.elKillcamBanner = this.hudRoot.querySelector('#bp-killcam-banner') as HTMLElement;
+    this.elPodium = this.hudRoot.querySelector('#bp-podium') as HTMLElement;
   }
 
   private mountDialog(): void {
@@ -1975,6 +2222,7 @@ export class HudController {
         zoom: 'ZOOM 2×/4×',
         throwFlag: 'PASS FLAG',
         camera: '3RD CAM',
+        scoreboard: 'SCORES',
         menu: 'MENU',
         respawn: 'RESPAWN',
         vgsShazbot: 'SHAZBOT',

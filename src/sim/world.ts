@@ -1,4 +1,4 @@
-import { ARMOR_CLASSES, GRENADES, getEffectiveMaxEnergy } from '../content/loadouts';
+import { ARMOR_CLASSES, GRENADES, getEffectiveMaxEnergy, WEAPONS } from '../content/loadouts';
 import { computeBotInput } from './ai';
 import { buildBaseObjectsForMap, stepBaseObjects } from './baseObjects';
 import {
@@ -7,11 +7,12 @@ import {
   spawnWeaponProjectile,
   stepDrones,
   stepFlags,
+  stepNuggets,
   stepProjectiles,
   stepRabbitFlag,
   throwGrenade,
 } from './combat';
-import { clamp, DetRng, SIM_DT } from './detMath';
+import { clamp, DetRng, dist3, SIM_DT } from './detMath';
 import { stepPlayerMovement } from './movement';
 import { KATABATIC_SPIRE } from './terrain';
 import type {
@@ -23,6 +24,7 @@ import type {
   GameModeId,
   MapDefinition,
   PackId,
+  PickupNugget,
   PlayerInput,
   PlayerState,
   ProjectileState,
@@ -55,11 +57,13 @@ const BOT_NAMES: Record<TeamId, string[]> = {
   1: ['Viper', 'Cinder', 'Kestrel', 'Crimson', 'Havoc', 'Talon', 'Scorch', 'Raptor'],
 };
 
-const ROLE_ROTATION: BotRole[] = ['capper', 'chaser', 'duelist', 'hof', 'duelist'];
+const ROLE_ROTATION: BotRole[] = ['capper', 'chaser', 'raider', 'hof', 'tech', 'duelist'];
 const ROLE_CLASS: Record<BotRole, ArmorClassId> = {
   capper: 'light',
   chaser: 'light',
   duelist: 'medium',
+  raider: 'medium',
+  tech: 'medium',
   hof: 'heavy',
 };
 
@@ -76,6 +80,7 @@ export class GameWorld {
   drones: TargetDrone[] = [];
   baseObjects: BaseObjectState[] = [];
   vehicles: VehicleState[] = [];
+  nuggets: PickupNugget[] = [];
   teamPower: [boolean, boolean] = [true, true];
   teamScores: [number, number] = [0, 0];
   scoreLimit = 5;
@@ -85,7 +90,9 @@ export class GameWorld {
   events: SimEvent[] = [];
 
   private nextProjId = 1;
+  private nextNuggetId = 1;
   private nextPlayerId = 1;
+  private lastBotVgsSec = -10;
   private prevInteractByPlayer = new Map<number, boolean>();
   localHumanId = 1;
 
@@ -146,6 +153,7 @@ export class GameWorld {
     this.drones = [];
     this.baseObjects = [];
     this.vehicles = [];
+    this.nuggets = [];
     this.teamPower = [true, true];
     this.teamScores = [0, 0];
     this.matchWinner = null;
@@ -318,6 +326,8 @@ export class GameWorld {
       thrustCooldown: 0,
       fireCooldown: 0,
       grenadeCooldown: 0,
+      ammoInMag: [WEAPONS[weapons[0]].magSize ?? 999, WEAPONS[weapons[1]].magSize ?? 999],
+      reloadTimer: 0,
       alive: true,
       respawnTimer: 0,
       carryingFlagTeam: null,
@@ -325,18 +335,25 @@ export class GameWorld {
       lastResupplySec: -999,
       kills: 0,
       deaths: 0,
+      killStreak: 0,
       bluePlates: 0,
       flagCaps: 0,
+      flagReturns: 0,
+      fastestGrabKmh: 0,
       score: 0,
       topSpeedKmh: 0,
       lastTerrainNormal: { x: 0, y: 1, z: 0 },
       lastDamagedBy: null,
       lastDamagedAtSec: -999,
+      lastKilledBy: null,
+      lastKilledWeapon: null,
+      lastKilledAtSec: -999,
       botRouteIdx: opts.spawnIdx % 3,
       botWaypointIdx: 0,
       botTargetId: null,
       botStrafeDir: opts.spawnIdx % 2 === 0 ? 1 : -1,
       botDecisionTimer: 0,
+      botBoostTimer: 1.5 + (opts.spawnIdx % 4) * 0.9,
     };
   }
 
@@ -377,6 +394,8 @@ export class GameWorld {
     p.energy = p.maxEnergy;
     p.shieldActive = false;
     p.activeSlot = 0;
+    p.ammoInMag = [WEAPONS[p.weapons[0]].magSize ?? 999, WEAPONS[p.weapons[1]].magSize ?? 999];
+    p.reloadTimer = 0;
   }
 
   setHumanLoadout(armorClass: ArmorClassId, pack: PackId, weapons?: [WeaponId, WeaponId]): void {
@@ -475,6 +494,8 @@ export class GameWorld {
     p.fireCooldown = 0;
     p.grenadeCooldown = 0;
     p.thrustCooldown = 0;
+    p.ammoInMag = [WEAPONS[p.weapons[0]].magSize ?? 999, WEAPONS[p.weapons[1]].magSize ?? 999];
+    p.reloadTimer = 0;
     p.shieldActive = false;
     p.alive = true;
     p.respawnTimer = 0;
@@ -505,16 +526,36 @@ export class GameWorld {
       drones: this.drones,
       baseObjects: this.baseObjects,
       vehicles: this.vehicles,
+      nuggets: this.nuggets,
       events: frameEvents,
       timeSec: this.timeSec,
       freeForAll: this.config.mode === 'rabbit',
       inheritanceOverride: this.config.inheritanceOverride,
       nextProjectileId: () => this.nextProjId++,
+      nextNuggetId: () => this.nextNuggetId++,
       onPlayerKilled: (victim, killer, weaponId, isMidair) => {
         const wasRabbit = this.config.mode === 'rabbit' && victim.carryingFlagTeam !== null;
+        const victimHadOwnTeamFlag =
+          this.config.mode === 'ctf' && killer !== null && victim.carryingFlagTeam === killer.team;
         victim.alive = false;
         victim.deaths++;
+        victim.killStreak = 0;
+        victim.lastKilledBy = killer?.id ?? null;
+        victim.lastKilledWeapon = weaponId;
+        victim.lastKilledAtSec = this.timeSec;
         victim.respawnTimer = this.config.mode === 'arena' ? 2.2 : 3.2;
+
+        // Drop glowing collectible Ammo/Health Nugget on elimination!
+        if (this.config.mode !== 'timetrial') {
+          this.nuggets.push({
+            id: this.nextNuggetId++,
+            pos: { x: victim.pos.x, y: victim.pos.y + 1.2, z: victim.pos.z },
+            vel: { x: victim.vel.x * 0.25, y: 7.5, z: victim.vel.z * 0.25 },
+            age: 0,
+            maxAge: 16,
+          });
+        }
+
         if (victim.carryingFlagTeam !== null) {
           dropPlayerFlag(victim, ctx, wasRabbit ? 14 : 4);
         }
@@ -525,6 +566,7 @@ export class GameWorld {
         }
         if (killer) {
           killer.kills++;
+          killer.killStreak++;
           if (this.config.mode === 'rabbit') {
             killer.score += wasRabbit ? 25 : 5;
           } else {
@@ -535,6 +577,45 @@ export class GameWorld {
           } else if (this.config.mode === 'arena') {
             // Honor-Fusor Arena: midair direct kills score +2, ground kills score +1!
             this.teamScores[killer.team] += isMidair ? 2 : 1;
+          }
+
+          if (victimHadOwnTeamFlag) {
+            killer.score += 200;
+            frameEvents.push({
+              type: 'accolade',
+              timeSec: this.timeSec,
+              actorId: killer.id,
+              targetId: victim.id,
+              label: 'FLAG DEFENDER',
+              pos: { ...victim.pos },
+            });
+          } else if (weaponId === 'fusion_mortar' && dist3(killer.pos, victim.pos) >= 75) {
+            killer.score += 250;
+            frameEvents.push({
+              type: 'accolade',
+              timeSec: this.timeSec,
+              actorId: killer.id,
+              targetId: victim.id,
+              label: 'ARTILLERY SHOT',
+              value: Math.round(dist3(killer.pos, victim.pos)),
+              pos: { ...victim.pos },
+            });
+          }
+
+          if (killer.killStreak === 3 || killer.killStreak === 5 || killer.killStreak === 8) {
+            frameEvents.push({
+              type: 'accolade',
+              timeSec: this.timeSec,
+              actorId: killer.id,
+              label:
+                killer.killStreak === 8
+                  ? 'UNSTOPPABLE'
+                  : killer.killStreak === 5
+                    ? 'RAMPAGE'
+                    : 'KILLING SPREE',
+              value: killer.killStreak,
+              pos: { ...killer.pos },
+            });
           }
         }
         frameEvents.push({
@@ -563,6 +644,13 @@ export class GameWorld {
 
       if (p.fireCooldown > 0) p.fireCooldown = Math.max(0, p.fireCooldown - dt);
       if (p.grenadeCooldown > 0) p.grenadeCooldown = Math.max(0, p.grenadeCooldown - dt);
+      if (p.reloadTimer > 0) {
+        p.reloadTimer = Math.max(0, p.reloadTimer - dt);
+        if (p.reloadTimer <= 0) {
+          const spec = WEAPONS[p.weapons[p.activeSlot]];
+          p.ammoInMag[p.activeSlot] = spec.magSize ?? 999;
+        }
+      }
 
       // Classic Tribes passive health regeneration out of combat
       if (p.hp < p.maxHp) {
@@ -587,6 +675,9 @@ export class GameWorld {
                 this.config.botDifficulty,
                 this.rng,
                 dt,
+                this.baseObjects,
+                this.vehicles,
+                this.timeSec,
               );
 
       activeInputsByPlayer.set(p.id, input);
@@ -651,9 +742,12 @@ export class GameWorld {
       );
     }
 
-    // 2. Step floating practice drones
+    // 2. Step floating practice drones & collectible health/ammo nuggets
     if (this.drones.length > 0) {
       stepDrones(dt, this.timeSec, this.drones);
+    }
+    if (this.nuggets.length > 0) {
+      stepNuggets(dt, this.nuggets, this.players, this.map, this.timeSec, frameEvents);
     }
 
     // 3. Step projectiles, splash impulse & combat hits
@@ -695,6 +789,64 @@ export class GameWorld {
     ) {
       if (this.teamScores[0] >= this.scoreLimit) this.matchWinner = 0;
       else if (this.teamScores[1] >= this.scoreLimit) this.matchWinner = 1;
+    }
+
+    // Throttled contextual bot VGS radio chatter (>= 4.5s spacing)
+    if (this.timeSec - this.lastBotVgsSec >= 4.5 && frameEvents.length > 0) {
+      for (let i = 0; i < frameEvents.length; i++) {
+        const ev = frameEvents[i];
+        let vgsCode = '';
+        let vgsText = '';
+        let speaker: PlayerState | undefined;
+        if (ev.type === 'flag_grab' && this.config.mode === 'ctf' && ev.actorId !== undefined) {
+          const grabber = this.getPlayerById(ev.actorId);
+          if (grabber?.isBot) {
+            speaker = grabber;
+            vgsCode = 'VFF';
+            vgsText = 'I have the flag!';
+          } else if (grabber?.isHuman) {
+            speaker = this.players.find((pl) => pl.isBot && pl.team !== grabber.team && pl.alive);
+            vgsCode = 'VFR';
+            vgsText = 'Retrieve our flag!';
+          }
+        } else if (
+          ev.type === 'accolade' &&
+          ev.label === 'BLUE PLATE SPECIAL' &&
+          ev.actorId === this.localHumanId
+        ) {
+          speaker = this.players.find((pl) => pl.isBot && pl.id !== ev.actorId);
+          if (speaker) {
+            const isTarget = speaker.id === ev.targetId;
+            vgsCode = isTarget ? 'VGS' : 'VGCN';
+            vgsText = isTarget ? 'Shazbot!' : 'Nice shot!';
+          }
+        } else if (ev.type === 'base_destroyed' && ev.label?.includes('GENERATOR')) {
+          speaker = this.players.find((pl) => pl.isBot && pl.id === ev.actorId);
+          if (speaker) {
+            vgsCode = 'VBG';
+            vgsText = 'Enemy generator destroyed!';
+          }
+        } else if (ev.type === 'base_repaired' && ev.label?.includes('GENERATOR')) {
+          speaker = this.players.find((pl) => pl.isBot && pl.id === ev.actorId);
+          if (speaker) {
+            vgsCode = 'VGR';
+            vgsText = 'Our generator is repaired!';
+          }
+        }
+        if (speaker && vgsCode) {
+          this.lastBotVgsSec = this.timeSec;
+          frameEvents.push({
+            type: 'vgs',
+            timeSec: this.timeSec,
+            actorId: speaker.id,
+            team: speaker.team,
+            vgsCode,
+            senderHandle: speaker.handle,
+            label: vgsText,
+          });
+          break;
+        }
+      }
     }
 
     this.events = frameEvents;

@@ -318,6 +318,17 @@ async function main(): Promise<void> {
       if (shotDir) {
         await page.screenshot({ path: path.join(shotDir, 'playtest-spawn.png') });
       }
+      // Hold Tab -> live translucent scoreboard showing all 10 players!
+      await page.keyboard.down('Tab');
+      await page.waitForSelector('#bp-scoreboard.show .sb-table tbody tr', { timeout: 5000 });
+      const sbRows = await page.locator('#bp-scoreboard .sb-table tbody tr').count();
+      if (sbRows < 10) {
+        throw new Error(`Expected 10 rows in live Tab scoreboard, got ${sbRows}`);
+      }
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-scoreboard.png') });
+      }
+      await page.keyboard.up('Tab');
 
       // ==================== SCENE 3: L3 AUTO-SKI + DOWNHILL BOWL + L1 DOWNJET + RIGHT-STICK AIM ====================
       // Click L3 (button 10) to toggle Auto-Ski ON!
@@ -452,7 +463,7 @@ async function main(): Promise<void> {
 
       // ==================== SCENE 8: ATPROTO TAB (DRAND DAILY + LEADERBOARD UI) ====================
       await setVirtualDualSense(page, [0, 0, 0, 0], []);
-      await page.keyboard.press('Tab');
+      await page.keyboard.press('KeyM');
       await page.waitForSelector('dialog#blueplate-menu[open]', { timeout: 5000 });
       await page.click('[data-focus-id="tab-atproto"]');
       await page.waitForSelector('[data-focus-id="btn-lb-refresh"]', { timeout: 5000 });
@@ -501,9 +512,22 @@ async function main(): Promise<void> {
         await page.screenshot({ path: path.join(shotDir, 'playtest-shrike.png') });
       }
 
+      // ==================== SCENE 10.5: END-OF-MATCH PODIUM & AWARDS ====================
+      await page.evaluate(() => window.__BLUEPLATE__?.triggerMatchEndForTest?.());
+      await page.waitForSelector('#bp-podium.show .award-box', { timeout: 5000 });
+      const awardCount = await page.locator('#bp-podium .award-box').count();
+      if (awardCount < 4) {
+        throw new Error(`Expected 4 podium awards, got ${awardCount}`);
+      }
+      if (shotDir) {
+        await page.screenshot({ path: path.join(shotDir, 'playtest-podium.png') });
+      }
+      await page.click('[data-podium-rematch]');
+      await waitFrames(page, 4);
+
       // ==================== SCENE 11: IN-BROWSER MAP FORGE -> LIVE 3D VOLCANIC HALFPIPE ====================
       await setVirtualDualSense(page, [0, 0, 0, 0], []);
-      await page.keyboard.press('Tab');
+      await page.keyboard.press('KeyM');
       await page.waitForSelector('dialog#blueplate-menu[open]', { timeout: 5000 });
       await page.click('[data-focus-id="tab-forge"]');
       await page.waitForSelector('[data-forge-test]', { timeout: 5000 });
